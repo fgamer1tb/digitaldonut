@@ -1,55 +1,86 @@
 # Write your GUI program here. Check out the readme to see how to view your gui after running.
-# donut shop by troy brewer
+#author: troy brewer
+#final project
 
+#importers
+from tkinter import PhotoImage
 from breezypythongui import EasyFrame
 
+# Main window 
+class donutshop(EasyFrame):
+    """Displays an image and a caption."""
 
-# main window
-class Donut(EasyFrame):
-    def __init__(self):
-        EasyFrame.__init__(self,title="DoNut ShOp", width="300",
-                 height="200", background="light blue")
-        self.addLabel(text="Donut Shop", row=0, column=0, columnspan=2, sticky="NSEW",)
+    # has a send output only the enter username works does not effect overall function
+    
+        # Event handling method. 
+    def getUserName(self):
+        text = self.prompterBox(title = "Input Dialog", promptString = "Your username:")
+        self.userLabel["text"] = "Hi " + text + "!"
 
-        self.Order=self.addButton(text= "Order Here", row=1, column=0, command=self.Order)
-        self.Basket = self.addButton(text= "Basket", row=1, column=1, command=self.Basket)
+    #Main window
+    def __init__(self,):
+        """Sets up the window and widgets."""
+        EasyFrame.__init__(self, title="DoNuts R' U Shop",background="light blue")
+        self.image_label = self.addLabel(text="", row = 0, column = 0, columnspan=3
+                           , sticky = "NSEW")
 
-    def Order(self):        
-        self.Basket["state"] ="disable"
+        #Load the image and associate it with the image label.
+        self.image = PhotoImage(file = "donutsfinal.gif")
+        self.image_label["image"] = self.image
+        self.Orderbtn=self.addButton(text="Place Order",row=2, column=0, rowspan=1,command=self.Orderbtn)
+        self.closebtn =self.addButton(text="Close",row=2,column=1,command=self.closebtn)
+        self.loginbtn=self.addButton(text="login",row=2, column=2,command=self.loginbtn)
+        self.userLabel = self.addLabel(text="", row=1, column=0, columnspan=3, background="light blue")
 
-    def Basket(self):
-        self.Order["state"]="normal"
-
-    # main window image
-# from breezypythongui import EasyFrame
-# from tkinter import PhotoImage
-
-# class donutImage(EasyFrame):
-#     """Displays an image and a caption."""
-
-#     def __init__(self):
-#         """Sets up the window and widgets."""
-#         EasyFrame.__init__(self)
-#         self.setResizable(False)
-#         imageLabel = self.addLabel(text = "",
-#                                    row = 0, column = 0,
-#                                    sticky = "NSEW")
-#         # textLabel = self.addLabel(text = "",
-#         #                           row = 1, column = 0,
-#         #                           sticky = "NSEW")
+        #First three buttons are for main window
+        #Opens an order list and give buttons a command
         
-#         # Load the image and associate it with the image label.
-#         self.image = PhotoImage(file = "donutsfinal.jpg")
-#         imageLabel["image"] = self.image
+    def Orderbtn(self):
+        self.Orderbtn.destroy()
+        #self.closebtn.destroy()
+        self.closebtn["state"] = "disabled"
+        self.loginbtn.destroy()
+        self.image_label.destroy()
+        self.panel = self.addPanel(row=0,column=0,columnspan=2, background="light blue")
+        self.panel_label = self.panel.addLabel(text="",row=0,column=0,columnspan=3)
+        self.image=PhotoImage(file="donutsfinal3.gif")
+        self.panel_label["image"]=self.image        
+        self.panel.addLabel(text="Flavors", row=1, column=0, sticky="SW",background="light blue")
+        self.panel.addLabel(text="Topping", row=1, column=1,sticky="SW",background="light blue")
+        self.plain =self.panel.addCheckbutton(text="plain",row=2, column=0,sticky="W")
+        self.chocolate =self.panel.addCheckbutton(text="chocolate",row=3, column=0,sticky="W")
+        self.straw =self.panel.addCheckbutton(text="strawberry",row=4, column=0,columnspan=1,sticky="W")
+        self.pumpk =self.panel.addCheckbutton(text="pumpkin",row=5, column=0,columnspan=1,sticky="W")
+        self.glazed =self.panel.addCheckbutton(text="glazed",row=2, column=1,columnspan=1,sticky="W")
+        self.whitechocolate =self.panel.addCheckbutton(text="white chocolate",row=3, column=1,columnspan=1,sticky="W")
+        self.cherry =self.panel.addCheckbutton(text= "cherry",row=4, column=1,columnspan=1,sticky="W")
+        self.peanutbtr =self.panel.addCheckbutton(text="peanut butter",row=5, column=1,columnspan=1,sticky="W")
+        #self.exitbtn= self.addButton("Exit", row=2,column=1,command=self.exitbtn)
+        self.Checkout = self.addButton("Checkout", row=2,column=0,command=self.checkout)
+
+    
+    def loginbtn(self):
+        self.getUserName()
+
+    #could not use exit twice 
+    #Exits current window
+    def closebtn(self):
+        self.winfo_toplevel().destroy()
+
+    #Second set of buttons if you place order
+    def checkout(self):
+        self.messageBox(title="donut order",message="Thank you for your order, we will now enjoy eating your donuts")
+        self.closebtn["state"] = "normal"
+        
+    #Exits current window
+    def exitbtn(self):
+        self.winfo_toplevel().destroy()
+
+    
 
 
-# if __name__ == "__main__":
-#     donutImage().mainloop()
-
-
-def main():
-    Donut().mainloop()
-
-
+#main program
 if __name__ == "__main__":
-    main()
+    donutshop().mainloop()
+    
+    
