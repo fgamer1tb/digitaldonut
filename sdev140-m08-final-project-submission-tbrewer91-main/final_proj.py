@@ -34,7 +34,6 @@ class donutshop(EasyFrame):
 
         #First three buttons are for main window
         #Opens an order list and give buttons a command
-        
     def Orderbtn(self):
         self.Orderbtn.destroy()
         #self.closebtn.destroy()
