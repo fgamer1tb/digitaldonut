@@ -1,5 +1,12 @@
-from breezypythongui import EasyFrame
+import sys
+from pathlib import Path
 from tkinter import Label, PhotoImage
+
+repo_root = Path(__file__).resolve().parent.parent
+if str(repo_root) not in sys.path:
+    sys.path.insert(0, str(repo_root))
+
+from breezypythongui import EasyFrame
 
 
 class Game_Gui(EasyFrame):
@@ -16,10 +23,10 @@ class Game_Gui(EasyFrame):
 
         # List of card image file paths
         self.card_image_paths = [
-            "large/card_back.png",
-            "large/Back_Red.png",
-            "large/Back_B_2.png",
-            "large/Back_R_2.png"
+            Path(__file__).resolve().parent / "Large" / "card_back.png",
+            Path(__file__).resolve().parent / "Large" / "Back_Red.png",
+            Path(__file__).resolve().parent / "Large" / "Back_B_2.png",
+            Path(__file__).resolve().parent / "Large" / "Back_R_2.png",
         ]
 
         # Create a row of card images
@@ -38,7 +45,7 @@ class Game_Gui(EasyFrame):
 
         self.card_labels = []  # Reset the list
         for col_index, image_path in enumerate(self.card_image_paths):
-            image = PhotoImage(file=image_path)
+            image = PhotoImage(file=str(image_path))
 
             label = Label(self.card_frame, image=image)
             label.image = image  # Keep reference to avoid garbage collection

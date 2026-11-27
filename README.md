@@ -1,6 +1,14 @@
 [![Review Assignment Due Date](https://classroom.github.com/assets/deadline-readme-button-22041afd0340ce965d47ae6ef1cefeee28c7c493a6346c4f15d667ab976d596c.svg)](https://classroom.github.com/a/U9-b5RnC)
 [![Open in Codespaces](https://classroom.github.com/assets/launch-codespace-2972f46106e565e64193e422d61a12cf1da4916b45550586e14ef0a7c637dd04.svg)](https://classroom.github.com/open-in-codespaces?assignment_repo_id=15811277)
 # Final Project
+
+This repository contains two projects:
+
+- [Digital Donut](./digitaldonut/)
+- [Canfield Solitaire](./canfield/)
+
+The shared `breezypythongui.py` support module remains at the repository root.
+
 Please follow the following requirements for your final project, this shows a detailed breakdown for how the points are distributed:  
 
 1. A working GUI tkinter application with at least two windows.   50 points

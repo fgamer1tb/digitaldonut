@@ -2,8 +2,16 @@
 #author: troy brewer
 #final project
 
+import sys
+from pathlib import Path
+
 #importers
 from tkinter import PhotoImage
+
+repo_root = Path(__file__).resolve().parent.parent
+if str(repo_root) not in sys.path:
+    sys.path.insert(0, str(repo_root))
+
 from breezypythongui import EasyFrame
 
 # Main window 
@@ -23,7 +31,7 @@ class donutshop(EasyFrame):
                            , sticky = "NSEW")
 
         #Load the image and associate it with the image label.
-        self.image = PhotoImage(file = "donutsfinal.gif")
+        self.image = PhotoImage(file=Path(__file__).resolve().parent / "donutsfinal.gif")
         self.image_label["image"] = self.image
         self.Orderbtn=self.addButton(text="Place Order",row=2, column=1, rowspan=1,command=self.Orderbtn)
         self.closebtn =self.addButton(text="Close",row=2,column=2,command=self.closebtn)
@@ -42,7 +50,7 @@ class donutshop(EasyFrame):
         
         #self.exitbtn= self.addButton("Exit", row=2,column=1,command=self.exitbtn)
         self.Checkout = self.addButton("Checkout", row=2,column=0,command=self.checkout)
-        self.closebtn =self.addButton("Back", row=2, column=0, command-self.back)
+        self.closebtn =self.addButton("Back", row=2, column=0, command=self.back)
     
     def loginbtn(self):
         self.getUserName()
@@ -60,7 +68,7 @@ class donut2(EasyFrame):
 
         self.panel = self.addPanel(row=0,column=0,columnspan=2, background="light blue")
         self.panel_label = self.panel.addLabel(text="",row=0,column=0,columnspan=3)
-        self.image=PhotoImage(file="donutsfinal3.gif")
+        self.image = PhotoImage(file=Path(__file__).resolve().parent / "donutsfinal3.gif")
         self.panel_label["image"]=self.image        
         self.panel.addLabel(text="Flavors", row=1, column=0, sticky="SW",background="light blue")
         self.panel.addLabel(text="Topping", row=1, column=1,sticky="SW",background="light blue")
@@ -78,7 +86,7 @@ class donut2(EasyFrame):
         self.messageBox(title="donut order",message="Thank you for your order, we will now enjoy eating your donuts")
         self.closebtn["state"] = "normal"
 
-    def 
+
         
     #Exits current window
     def exitbtn(self):
