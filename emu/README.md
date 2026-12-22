@@ -18,7 +18,7 @@ py -3.15 -m emu
 
 Windows users can also double-click `run-emulator.bat` from the repository
 root. Run all emulator tests with the same interpreter using
-`python -m unittest emu.test_core emu.test_emuxb`.
+`python -m unittest emu.test_core emu.test_emuxb emu.test_dvd`.
 
 ## Quick start
 
@@ -30,8 +30,10 @@ root. Run all emulator tests with the same interpreter using
 3. Select an `.xbe` file the same way. Use **Run XBE**, **Trace XBE**, or
    **Step XBE** on the toolbar to inspect it. Trace and step are also available
    from the **Help** menu.
-4. To inspect a BIOS, use **Load BIOS**, then **Trace BIOS**, **Run BIOS**, or
-   **Step BIOS**. This observes BIOS execution but does not mean the Xbox booted.
+4. To inspect a BIOS, use **Load BIOS** and optionally load a separate
+   512-byte MCPX image with **Load MCPX Boot ROM**. You can also mount an Xbox
+   DVD image with **Load DVD**, then use **Trace BIOS**, **Run BIOS**, or
+   **Step BIOS**. BIOS execution and DVD access do not yet mean the Xbox booted.
 
 ## Execution limits
 
@@ -59,15 +61,26 @@ execution with an error. The core registers PCI identities for the Xbox host
 bridge (`10DE:02A5`, revision `A1`) at `00:00.0`, LPC bridge (`10DE:01B2`,
 revision `B2`) at `00:01.0`, and SMBus controller (`10DE:01B4`, revision `B1`)
 at `00:01.1`. These PCI identities, LPC boot-ROM control, and minimal SMBus
-transactions are supported, but most Xbox chipset behavior is not. The LPC
-bridge supports the boot-ROM control at configuration offset `0x80`: setting
-bit 1 disables the mapped BIOS until system reset, which restores the ROM
-mapping. The SMBus controller exposes a 32-byte I/O region at `0xC000` through
-PCI BAR1 and supports a minimal byte-read/byte-write transaction model. Attached
+transactions are supported, but most Xbox chipset behavior is not. An optional
+512-byte MCPX boot ROM overlays the end of the BIOS at `0xFFFFFE00` and its
+real-mode alias at `0x000FFE00`. The LPC bridge control at configuration offset
+`0x80` disables only this overlay when bit 1 is set, revealing the main BIOS
+bytes underneath; system reset reenables the overlay. The SMBus controller
+exposes a 32-byte I/O region at `0xC000` through
+PCI BAR1 and supports AMD756 byte-data transactions using the host address,
+command, data, and start-bit registers. Success and protocol-error status are
+modeled; other transaction types and interrupt signaling are not. Attached
 `I2CDevice` instances, including the synthetic EEPROM, can be accessed by the
 guest SMBus address register.
 `XboxCore` also attaches a default 256-byte EEPROM at I2C address `0x54`.
 The UI can load or save this EEPROM as a 256-byte binary image.
+The read-only `XboxDVDImage` reader validates raw Xbox DVD images, reads
+2048-byte sectors, and extracts files such as `default.xbe` from XDVDFS. An
+ATAPI packet device is exposed at the legacy primary IDE ports and PCI
+`00:09.0`; its polling PIO path supports device identification, inquiry,
+capacity, TOC, sense, and sector reads. DMA and IDE interrupts are not modeled.
+This does not complete BIOS DVD boot: additional Xbox chipset devices,
+firmware-specific boot behavior, graphics, and kernel handoff remain missing.
 The XBE loader validates the `XBEH` header, decodes the entry point, and maps
 section raw data into Xbox virtual memory. It rejects section overlaps,
 out-of-RAM sections, and entry points outside loaded sections before mapping
@@ -85,12 +98,16 @@ The UI Help menu can open an XBE kernel import report with thunk addresses,
 ordinals, and resolved or unresolved names.
 When an XBE calls an unimplemented kernel thunk, execution stops with its
 ordinal and known export name instead of only reporting an unmapped address.
+`InterlockedDecrement` and `InterlockedIncrement` update the 32-bit value
+addressed by ECX and return the updated value; guest thread concurrency is not
+modeled.
 `KeGetCurrentIrql` is minimally emulated as passive-level (`0`) because
 interrupt levels are not modeled. `KeEnterCriticalRegion` and
 `KeLeaveCriticalRegion` are no-ops because thread and APC delivery are not
 modeled. `KeIsExecutingDpc` returns false because DPC execution is not
-modeled. `KeTestAlertThread` returns false because thread alert state is not
-modeled. Xbox runtime loading is not implemented.
+modeled. `KeTestAlertThread` returns false and removes its 4-byte `AlertMode`
+argument from the guest stack; thread alert state is not modeled. Xbox runtime
+loading is not implemented.
 These IDs and revisions follow [xemu's Xbox PCI definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/xbox_pci.c)
 and [PCI ID definitions](https://github.com/xemu-project/xemu/blob/master/include/hw/pci/pci_ids.h).
 

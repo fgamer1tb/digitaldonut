@@ -46,9 +46,13 @@ class CanfieldSolitaire:
         "Stock resets",
         "Completion bonus",
     )
+    DRAW_MODES = {"1 card": 1, "3 cards": 3}
 
-    def __init__(self):
+    def __init__(self, draw_count=1):
+        if draw_count not in (1, 3):
+            raise ValueError("Draw count must be 1 or 3.")
 
+        self.draw_count = draw_count
         self.deck = self.create_deck()
         random.shuffle(self.deck)
         self.foundation = [[] for _ in range(4)]
@@ -217,10 +221,11 @@ class CanfieldSolitaire:
     def draw_card(self):
         if self.deck:
             self.save_state()
-            card = self.deck.pop()
-            self.waste.append(card)
+            for _ in range(min(self.draw_count, len(self.deck))):
+                card = self.deck.pop()
+                self.waste.append(card)
+                print(f"Drew {card} from draw deck to waste.")
             self.add_score("Stock draws", self.SCORE_DECREMENT_DRAW)
-            print(f"Drew {card} from draw deck to waste.")
 
         elif self.waste:
             waste_order = self.waste[:]
@@ -589,6 +594,39 @@ class CanfieldGUI:
         "accent": "#F2C14E",
         "selection": "#56CFE1",
     }
+    HELP_TEXT = (
+        "OBJECTIVE\n"
+        "Move all 52 cards onto the four foundation piles.\n\n"
+        "STARTING THE GAME\n"
+        "The first click on the stock starts the deal. It reveals the "
+        "foundation's starting rank and deals the tableau.\n\n"
+        "FOUNDATIONS\n"
+        "Build each suit upward in rank, starting with the rank shown by "
+        "the first foundation card. King wraps around to Ace.\n\n"
+        "TABLEAU\n"
+        "Build downward by one rank, alternating red and black suits. You "
+        "can move a valid descending sequence together. While reserve cards "
+        "remain, only the top reserve card can fill an empty tableau column; "
+        "after the reserve is empty, any legal card can fill an empty column.\n\n"
+        "STOCK AND WASTE\n"
+        "Choose Draw 1 or Draw 3 when starting or restarting. Each stock "
+        "click draws "
+        "up to that many cards to the waste; only its top card can be played. "
+        "When the stock is empty, click it to recycle the waste back into the "
+        "stock.\n\n"
+        "MOVING CARDS\n"
+        "Click a waste card, then click a tableau column to move it there. "
+        "Double-click the waste card to try moving it to a foundation. "
+        "Click a movable tableau card or run, then click its destination.\n\n"
+        "RESERVE AND AUTOMATIC MOVES\n"
+        "Playable reserve cards move automatically. Empty tableau columns "
+        "are refilled from the reserve when possible.\n\n"
+        "CONTROLS\n"
+        "Undo reverses the last move. Hint highlights a suggested move. "
+        "Auto Finish plays available moves to the foundations until no "
+        "progress can be made. Score Details shows how your score was earned. "
+        "The selected difficulty is shown in the score header while playing."
+    )
 
     def __init__(self, game):
         self.game = game
@@ -599,6 +637,11 @@ class CanfieldGUI:
         self.auto_complete_check_state = None
         self.auto_complete_check_result = False
         self.auto_complete_prompt_state = None
+        self.stock_cycle_has_legal_move = False
+        self.stock_cycle_start_position = None
+        self.no_moves_prompt_state = None
+        self.game_over = False
+        self.start_cancelled = False
         self.root = tk.Tk()
         self.root.title("Canfield Solitaire")
         self.root.configure(bg=self.COLORS["felt"])
@@ -610,6 +653,16 @@ class CanfieldGUI:
         self.deal_steps = []
         self.deal_step_index = 0
         self.deal_after_id = None
+
+        self.root.withdraw()
+        self.show_help(wait_for_close=True)
+        draw_count = self.ask_difficulty()
+        if draw_count is None:
+            self.start_cancelled = True
+            self.root.destroy()
+            return
+        self.game.draw_count = draw_count
+        self.root.deiconify()
 
         self.create_frames()
         self.win_label = tk.Label(
@@ -625,6 +678,79 @@ class CanfieldGUI:
         )
         self.card_images = self.load_card_images()
         self.start_deal_animation()
+
+    def ask_difficulty(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Choose Difficulty")
+        dialog.configure(bg=self.COLORS["felt"])
+        dialog.resizable(False, False)
+        if self.root.state() != "withdrawn":
+            dialog.transient(self.root)
+
+        result = {"draw_count": None}
+
+        def choose_draw_count(draw_count):
+            result["draw_count"] = draw_count
+            dialog.destroy()
+
+        tk.Label(
+            dialog,
+            text="Choose your stock draw difficulty",
+            font=("Segoe UI", 13, "bold"),
+            bg=self.COLORS["felt"],
+            fg=self.COLORS["text"],
+        ).pack(padx=22, pady=(20, 12))
+        tk.Label(
+            dialog,
+            text="Draw one card for an easier game, or three for a challenge.",
+            font=("Segoe UI", 9),
+            bg=self.COLORS["felt"],
+            fg=self.COLORS["muted"],
+        ).pack(padx=22, pady=(0, 14))
+
+        choices = tk.Frame(dialog, bg=self.COLORS["felt"])
+        choices.pack(padx=16, pady=(0, 18))
+        for label, draw_count in CanfieldSolitaire.DRAW_MODES.items():
+            tk.Button(
+                choices,
+                text=f"Draw {label}",
+                command=lambda count=draw_count: choose_draw_count(count),
+                font=("Segoe UI", 10, "bold"),
+                bg=self.COLORS["panel"],
+                fg=self.COLORS["text"],
+                activebackground=self.COLORS["panel_active"],
+                activeforeground=self.COLORS["text"],
+                relief="flat",
+                padx=14,
+                pady=8,
+                cursor="hand2",
+            ).pack(side="left", padx=6)
+        tk.Button(
+            choices,
+            text="Cancel",
+            command=dialog.destroy,
+            font=("Segoe UI", 10, "bold"),
+            bg=self.COLORS["panel"],
+            fg=self.COLORS["text"],
+            activebackground=self.COLORS["panel_active"],
+            activeforeground=self.COLORS["text"],
+            relief="flat",
+            padx=14,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="left", padx=6)
+
+        dialog.update_idletasks()
+        width, height = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+        x = (dialog.winfo_screenwidth() - width) // 2
+        y = (dialog.winfo_screenheight() - height) // 2
+        dialog.geometry(f"+{x}+{y}")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        dialog.focus_force()
+        self.root.wait_window(dialog)
+        return result["draw_count"]
 
     def start_deal_animation(self):
         """Reveals the initial cards one at a time."""
@@ -685,7 +811,8 @@ class CanfieldGUI:
         Creates frames for different sections of the game.
         """
         self.score_label = tk.Label(
-            self.root, text=f"CANFIELD SOLITAIRE     |     SCORE  {self.game.score}",
+            self.root,
+            text=self.score_header_text(),
             font=("Segoe UI", 17, "bold"), bg=self.COLORS["felt"],
             fg=self.COLORS["text"], pady=8,
         )
@@ -701,7 +828,7 @@ class CanfieldGUI:
             ("reserve_frame", 2, 0, 1, 10, 8, "n"),
             ("tableau_frame", 2, 1, 4, 8, 8, "n"),
             ("draw_deck_frame", 3, 0, 1, 10, 8, "n"),
-            ("waste_frame", 3, 1, 4, 8, 8, "n"),
+            ("waste_frame", 3, 1, 2, 8, 8, "n"),
             ("controls_frame", 4, 0, 5, 8, (0, 10), "nsew"),
         )
         for name, row, column, span, padx, pady, sticky in layout:
@@ -725,6 +852,7 @@ class CanfieldGUI:
             padx=14, pady=9, cursor="hand2",
         )
         for text, command in (
+            ("Help", self.show_help),
             ("Undo", self.undo_move_gui),
             ("Hint", self.show_hint),
             ("Auto Finish", self.auto_finish_gui),
@@ -798,12 +926,14 @@ class CanfieldGUI:
             self.win_label.place_forget()
         self.fit_window_to_content()
         self.maybe_prompt_auto_complete()
+        self.maybe_prompt_no_moves()
 
     def maybe_prompt_auto_complete(self):
         if (
             self.deal_animation_active
             or not self.game.board_initialized
             or self.game.is_won()
+            or self.game_over
         ):
             return
 
@@ -836,13 +966,93 @@ class CanfieldGUI:
         ):
             self.auto_finish_gui(ask_confirmation=False)
 
+    def _game_position(self):
+        return tuple(
+            tuple((card.rank, card.suit) for card in pile)
+            for pile in (
+                self.game.deck,
+                self.game.waste,
+                self.game.reserve,
+                *self.game.tableau,
+                *self.game.foundation,
+            )
+        )
+
+    def _board_position(self):
+        return tuple(
+            tuple((card.rank, card.suit) for card in pile)
+            for pile in (
+                self.game.reserve,
+                *self.game.tableau,
+                *self.game.foundation,
+            )
+        )
+
+    def maybe_prompt_no_moves(self):
+        if (
+            self.deal_animation_active
+            or not self.game.board_initialized
+            or self.game.is_won()
+            or self.game_over
+        ):
+            return
+
+        hint = self.game.find_hint()
+        if hint is not None and hint[0] != "draw_stock":
+            self.stock_cycle_has_legal_move = True
+            return
+        if hint is None:
+            self.show_no_moves_advice()
+
+    def show_no_moves_advice(self, full_stock_cycle=False):
+        if self.game.is_won():
+            return
+        position = self._game_position()
+        if position == self.no_moves_prompt_state:
+            return
+        self.no_moves_prompt_state = position
+        self.game_over = True
+        message = (
+            "No playable moves were found during a full stock cycle. "
+            "Start a new game using Restart."
+            if full_stock_cycle
+            else "No legal moves remain. Start a new game using Restart."
+        )
+        messagebox.showinfo(
+            "Game Over",
+            message,
+            parent=self.root,
+        )
+
+    def finish_stock_cycle(self):
+        if self.game_over:
+            return True
+        board_position = self._board_position()
+        if board_position != self.stock_cycle_start_position:
+            print(
+                "No game over: tableau, reserve, or foundations changed "
+                "during this stock cycle."
+            )
+            self.stock_cycle_start_position = board_position
+            self.stock_cycle_has_legal_move = False
+            return False
+        if self.stock_cycle_has_legal_move:
+            print("No game over: a playable move was found during this stock cycle.")
+        else:
+            print("No playable moves found during a full stock cycle; ending game.")
+            self.show_no_moves_advice(full_stock_cycle=True)
+            return self.game_over
+        self.stock_cycle_start_position = board_position
+        self.stock_cycle_has_legal_move = False
+        return False
+
     def clear_hint(self):
         for widget in self.hint_widgets:
             widget.config(highlightthickness=0)
         self.hint_widgets.clear()
 
     def show_hint(self):
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
 
         if self.selected_source is not None:
@@ -926,8 +1136,13 @@ class CanfieldGUI:
 
     def update_score(self):
         """Updates the score label."""
-        self.score_label.config(
-            text=f"CANFIELD SOLITAIRE     |     SCORE  {self.game.score}"
+        self.score_label.config(text=self.score_header_text())
+
+    def score_header_text(self):
+        draw_mode = f"DRAW {self.game.draw_count}"
+        return (
+            f"CANFIELD SOLITAIRE     |     SCORE  {self.game.score}"
+            f"     |     DIFFICULTY  {draw_mode}"
         )
 
     def section_heading(self, frame, text, columnspan=1, pady=(0, 6)):
@@ -1079,7 +1294,9 @@ class CanfieldGUI:
 
     def display_reserve(self):
         """Displays the reserve pile."""
-        self.section_heading(self.reserve_frame, "RESERVE")
+        self.section_heading(
+            self.reserve_frame, f"RESERVE  -  {len(self.game.reserve)}"
+        )
         self.reserve_card_widget = None
         if self.game.reserve and (
             not self.deal_animation_active or self.deal_reserve_visible
@@ -1107,40 +1324,66 @@ class CanfieldGUI:
 
     def display_waste(self):
         """Displays the waste pile."""
-        self.section_heading(
-            self.waste_frame, f"WASTE  -  {len(self.game.waste)}", columnspan=4
-        )
+        self.waste_frame.grid_propagate(True)
+        self.waste_frame.configure(width=0, height=0)
+        self.section_heading(self.waste_frame, f"WASTE  -  {len(self.game.waste)}")
         self.waste_card_widget = None
-        for column in range(4):
-            self.waste_frame.grid_columnconfigure(column, weight=1)
 
-        if self.game.waste:
-            card = self.game.waste[-1]
-            card_label = self.display_card(
-                self.waste_frame, card, columnspan=4
-            )
-            self.waste_card_widget = card_label
-            card_label.grid_configure(pady=(0, 4))
+        visible_cards = self._visible_waste_cards()
+        if not visible_cards:
+            self.empty_slot(self.waste_frame)
+            return
 
-            card_label.bind(
-                "<Button-1>",
-                lambda event, c=card, w=card_label: self.select_waste_card(c, w)
-            )
+        card_labels = []
+        for card in visible_cards:
+            card_label = self.display_card(self.waste_frame, card)
+            card_labels.append(card_label)
 
-            card_label.bind("<Double-1>", lambda event: self.move_waste_gui())
-        else:
-            self.empty_slot(self.waste_frame, columnspan=4)
+        self.waste_card_widget = card_labels[-1]
+        self.waste_card_widget.bind(
+            "<Button-1>",
+            lambda event, c=visible_cards[-1], w=self.waste_card_widget:
+                self.select_waste_card(c, w),
+        )
+        self.waste_card_widget.bind(
+            "<Double-1>", lambda event: self.move_waste_gui()
+        )
+
+        if len(card_labels) == 1:
+            self.waste_card_widget.grid_configure(pady=(0, 4))
+            return
+
+        self.waste_frame.update_idletasks()
+        card_width = max(label.winfo_reqwidth() for label in card_labels)
+        card_height = max(label.winfo_reqheight() for label in card_labels)
+        offset = max(18, card_width // 4)
+        heading_height = 24
+        self.waste_frame.configure(
+            width=card_width + offset * (len(card_labels) - 1),
+            height=card_height + heading_height,
+        )
+        self.waste_frame.grid_propagate(False)
+        for index, card_label in enumerate(card_labels):
+            card_label.place(x=index * offset, y=heading_height)
+
+    def _visible_waste_cards(self):
+        return self.game.waste[-self.game.draw_count:]
 
     def drew_card(self):
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
         if not self.game.board_initialized:
             self.game.initialize_play_area()
             self.selected_source = None
+            self.stock_cycle_has_legal_move = False
+            self.stock_cycle_start_position = self._board_position()
             self.update_gui(parts_to_update=[
                 "draw_stock", "waste", "foundation", "tableau",
                 "reserve", "score",
             ])
+            return
+        recycling_stock = not self.game.deck and bool(self.game.waste)
+        if recycling_stock and self.finish_stock_cycle():
             return
         self.game.draw_card()
         self.update_gui(parts_to_update=["draw_stock", "waste", "score"])
@@ -1167,7 +1410,7 @@ class CanfieldGUI:
             print(f"Card {card} is not moveable.")
 
     def select_waste_card(self, card, widget):
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
         self.clear_hint()
         if self.selected_source == "waste":
@@ -1180,7 +1423,7 @@ class CanfieldGUI:
         )
 
     def handle_tableau_click(self, tableau_index, card=None, widget=None):
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
         self.clear_hint()
         if self.selected_source == "waste":
@@ -1206,7 +1449,7 @@ class CanfieldGUI:
             print("The selected tableau cards cannot be moved as a valid run.")
 
     def move_waste_gui(self, tableau_index=None):
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
         self.clear_hint()
         moved = (
@@ -1231,7 +1474,7 @@ class CanfieldGUI:
         Handles the Undo button click.
         Reverts the game state to the last saved state and updates the GUI.
         """
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
         self.game.undo_move()
         self.update_gui()  # Refresh the entire GUI
@@ -1244,8 +1487,73 @@ class CanfieldGUI:
         lines.append(f"\nTotal score: {self.game.score}")
         messagebox.showinfo("Score Breakdown", "\n".join(lines), parent=self.root)
 
+    def show_help(self, wait_for_close=False):
+        help_window = tk.Toplevel(self.root)
+        help_window.title("Canfield Solitaire Help")
+        help_window.configure(bg=self.COLORS["felt"])
+        if self.root.state() != "withdrawn":
+            help_window.transient(self.root)
+        help_window.resizable(False, False)
+
+        content = tk.Frame(help_window, bg=self.COLORS["felt"], padx=16, pady=14)
+        content.pack(fill="both", expand=True)
+        tk.Label(
+            content,
+            text="How to Play Canfield",
+            font=("Segoe UI", 16, "bold"),
+            bg=self.COLORS["felt"],
+            fg=self.COLORS["text"],
+        ).pack(anchor="w", pady=(0, 10))
+
+        text_frame = tk.Frame(content, bg=self.COLORS["felt"])
+        text_frame.pack(fill="both", expand=True)
+        rules = tk.Text(
+            text_frame,
+            width=72,
+            height=25,
+            wrap="word",
+            font=("Segoe UI", 10),
+            bg=self.COLORS["panel"],
+            fg=self.COLORS["text"],
+            relief="flat",
+            padx=12,
+            pady=10,
+        )
+        rules.insert("1.0", self.HELP_TEXT)
+        rules.configure(state="disabled")
+        rules.pack(side="left", fill="both", expand=True)
+        scrollbar = tk.Scrollbar(text_frame, command=rules.yview)
+        scrollbar.pack(side="right", fill="y")
+        rules.configure(yscrollcommand=scrollbar.set)
+
+        tk.Button(
+            content,
+            text="Close",
+            command=help_window.destroy,
+            font=("Segoe UI", 10, "bold"),
+            bg=self.COLORS["panel"],
+            fg=self.COLORS["text"],
+            activebackground=self.COLORS["panel_active"],
+            activeforeground=self.COLORS["text"],
+            relief="flat",
+            padx=16,
+            pady=7,
+            cursor="hand2",
+        ).pack(anchor="e", pady=(10, 0))
+
+        width, height = 650, 590
+        x = (help_window.winfo_screenwidth() - width) // 2
+        y = (help_window.winfo_screenheight() - height) // 2
+        help_window.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
+        help_window.protocol("WM_DELETE_WINDOW", help_window.destroy)
+        help_window.bind("<Escape>", lambda _event: help_window.destroy())
+        help_window.grab_set()
+        help_window.focus_set()
+        if wait_for_close:
+            self.root.wait_window(help_window)
+
     def auto_finish_gui(self, ask_confirmation=True):
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
         block_reason = self.game.auto_complete_block_reason()
         if block_reason:
@@ -1279,10 +1587,17 @@ class CanfieldGUI:
         Handles the Restart button click.
         Resets the game state and updates the GUI.
         """
-        self.game = CanfieldSolitaire()  # Create a new game instance
+        draw_count = self.ask_difficulty()
+        if draw_count is None:
+            return
+        self.game = CanfieldSolitaire(draw_count=draw_count)
         self.auto_complete_check_state = None
         self.auto_complete_check_result = False
         self.auto_complete_prompt_state = None
+        self.stock_cycle_has_legal_move = False
+        self.stock_cycle_start_position = None
+        self.no_moves_prompt_state = None
+        self.game_over = False
         self.clear_frames()  # Clear all frames
         self.selected_source = None
         self.start_deal_animation()
@@ -1292,7 +1607,7 @@ class CanfieldGUI:
         """
         Handles moving the top card from a tableau column to the foundation.
         """
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
         self.clear_hint()
         if self.game.move_tableau_to_foundation(tableau_index):
@@ -1304,7 +1619,7 @@ class CanfieldGUI:
         """
         Handles moving a valid run from one tableau column to another.
         """
-        if self.deal_animation_active:
+        if self.deal_animation_active or self.game_over:
             return
         self.clear_hint()
         if self.game.move_tableau_to_tableau(source_index, target_index, card_count):
@@ -1315,8 +1630,8 @@ class CanfieldGUI:
 
     def run(self):
         """Runs the GUI main loop to start the Canfield Solitaire game."""
-        """Runs the GUI main loop."""
-        self.root.mainloop()
+        if not self.start_cancelled:
+            self.root.mainloop()
 
 
 if __name__ == "__main__":

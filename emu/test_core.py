@@ -10,6 +10,9 @@ from .core import (
     ExecutionLimitError,
     I2CDevice,
     IOPortAccessError,
+    MCPX_BOOTROM_ALIAS_BASE,
+    MCPX_BOOTROM_BASE,
+    MCPX_BOOTROM_SIZE,
     Memory,
     MemoryAccessError,
     UnsupportedInstructionError,
@@ -90,6 +93,50 @@ class MemoryTests(unittest.TestCase):
 
 
 class CpuTests(unittest.TestCase):
+    def test_mcpx_bootrom_must_be_exactly_512_bytes(self):
+        core = XboxCore(ram_size=4096)
+
+        with self.assertRaisesRegex(ValueError, "exactly 512 bytes"):
+            core.load_mcpx_bootrom(b"\x00" * (MCPX_BOOTROM_SIZE - 1))
+
+        self.assertEqual(core.mcpx_bootrom_size, 0)
+
+    def test_mcpx_bootrom_can_be_loaded_before_the_bios(self):
+        core = XboxCore(ram_size=4096)
+        bootrom = b"\x5A" * MCPX_BOOTROM_SIZE
+
+        core.load_mcpx_bootrom(bootrom)
+        self.assertFalse(core.memory.is_mapped(MCPX_BOOTROM_BASE))
+
+        core.load_bios(b"\x33" * 4096)
+
+        self.assertEqual(
+            core.memory.read(MCPX_BOOTROM_BASE, MCPX_BOOTROM_SIZE),
+            bootrom,
+        )
+        self.assertEqual(
+            core.memory.read(MCPX_BOOTROM_ALIAS_BASE, MCPX_BOOTROM_SIZE),
+            bootrom,
+        )
+
+    def test_small_bios_rejection_preserves_existing_mapping(self):
+        core = XboxCore(ram_size=4096)
+        bios = b"\x33" * 4096
+        bootrom = b"\x5A" * MCPX_BOOTROM_SIZE
+        core.load_bios(bios)
+        core.load_mcpx_bootrom(bootrom)
+        previous_base = core.bios_base
+
+        with self.assertRaisesRegex(ValueError, "at least 512 bytes"):
+            core.load_bios(b"\x90" * 16)
+
+        self.assertEqual(core.bios_base, previous_base)
+        self.assertEqual(core.bios_size, len(bios))
+        self.assertEqual(
+            core.memory.read(MCPX_BOOTROM_BASE, MCPX_BOOTROM_SIZE),
+            bootrom,
+        )
+
     def test_arithmetic_and_register_instructions(self):
         core = XboxCore(ram_size=4096)
         core.load_program(bytes.fromhex("B80500000005030000002D020000004048F4"))
@@ -255,6 +302,8 @@ class CpuTests(unittest.TestCase):
             (0x80000808, 0x060100B2),
             (0x80000900, 0x01B410DE),
             (0x80000908, 0x0C0500B1),
+            (0x80004800, 0x70108086),
+            (0x80004808, 0x01018000),
         )
         for address, value in expected:
             with self.subTest(address=hex(address)):
@@ -283,29 +332,85 @@ class CpuTests(unittest.TestCase):
         core.io_bus.write(core.smbus.ADDRESS + core.smbus.BASE_PORT, 1, 0xAA)
         core.io_bus.write(core.smbus.COMMAND + core.smbus.BASE_PORT, 1, 0x10)
         core.io_bus.write(core.smbus.DATA0 + core.smbus.BASE_PORT, 1, 0x42)
-        core.io_bus.write(core.smbus.CONTROL + core.smbus.BASE_PORT, 1, 0x40)
+        core.io_bus.write(core.smbus.CONTROL + core.smbus.BASE_PORT, 1, 0x0A)
 
         self.assertEqual(eeprom.read_byte(0x10), 0x42)
-        self.assertEqual(core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1), 0x02)
+        self.assertEqual(
+            core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1),
+            core.smbus.STATUS_HOST_CYCLE,
+        )
 
         core.io_bus.write(core.smbus.ADDRESS + core.smbus.BASE_PORT, 1, 0xAB)
         core.io_bus.write(core.smbus.COMMAND + core.smbus.BASE_PORT, 1, 0x10)
-        core.io_bus.write(core.smbus.CONTROL + core.smbus.BASE_PORT, 1, 0x40)
+        core.io_bus.write(core.smbus.CONTROL + core.smbus.BASE_PORT, 1, 0x0A)
 
         self.assertEqual(
             core.io_bus.read(core.smbus.DATA0 + core.smbus.BASE_PORT, 1),
             0x42,
         )
-        self.assertEqual(core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1), 0x02)
+        self.assertEqual(
+            core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1),
+            core.smbus.STATUS_HOST_CYCLE,
+        )
+
+    def test_smbus_amd756_byte_data_register_layout(self):
+        core = XboxCore(ram_size=4096)
+        program = bytes.fromhex(
+            "BA04C00000B0A8EE"  # Address the default EEPROM at 0x54
+            "BA08C00000B010EE"  # Select EEPROM byte offset 0x10
+            "BA06C00000B042EE"  # Set the byte-data payload
+            "BA02C00000B00AEE"  # Start an AMD756 byte-data transaction
+            "F4"
+        )
+        core.load_program(program)
+
+        self.assertEqual(core.run(), 13)
+        self.assertEqual(core.eeprom.read_byte(0x10), 0x42)
+        self.assertEqual(
+            core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1),
+            core.smbus.STATUS_HOST_CYCLE,
+        )
+
+    def test_smbus_masks_control_read_and_reports_abort(self):
+        core = XboxCore(ram_size=4096)
+
+        core.io_bus.write(core.smbus.CONTROL + core.smbus.BASE_PORT, 1, 0xE0)
+
+        self.assertEqual(
+            core.io_bus.read(core.smbus.CONTROL + core.smbus.BASE_PORT, 1),
+            0,
+        )
+        self.assertEqual(
+            core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1),
+            core.smbus.STATUS_ABORT,
+        )
+
+    def test_smbus_reports_unsupported_protocol(self):
+        core = XboxCore(ram_size=4096)
+
+        core.io_bus.write(core.smbus.CONTROL + core.smbus.BASE_PORT, 1, 0x09)
+
+        self.assertEqual(
+            core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1),
+            core.smbus.STATUS_PROTOCOL_ERROR,
+        )
 
     def test_smbus_reports_missing_i2c_device(self):
         core = XboxCore(ram_size=4096)
 
         core.io_bus.write(core.smbus.ADDRESS + core.smbus.BASE_PORT, 1, 0xAA)
         core.io_bus.write(core.smbus.COMMAND + core.smbus.BASE_PORT, 1, 0x10)
-        core.io_bus.write(core.smbus.CONTROL + core.smbus.BASE_PORT, 1, 0x40)
+        core.io_bus.write(core.smbus.CONTROL + core.smbus.BASE_PORT, 1, 0x0A)
 
-        self.assertEqual(core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1), 0x44)
+        self.assertEqual(
+            core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1),
+            core.smbus.STATUS_PROTOCOL_ERROR,
+        )
+        core.io_bus.write(core.smbus.STATUS + core.smbus.BASE_PORT, 1, 0x04)
+        self.assertEqual(
+            core.io_bus.read(core.smbus.STATUS + core.smbus.BASE_PORT, 1),
+            0,
+        )
 
     def test_xbox_core_has_default_256_byte_eeprom(self):
         core = XboxCore(ram_size=4096)
@@ -456,6 +561,40 @@ class CpuTests(unittest.TestCase):
         ):
             core.run_xbe()
 
+    def test_run_xbe_emulates_interlocked_decrement(self):
+        core = XboxCore(ram_size=256 * 1024)
+        code = bytes.fromhex("B920090100FF1500090100F4")
+        xbe = core.load_xbe(
+            _make_test_xbe(section_data=code, section_virtual_size=16)
+        )
+        core.memory.write_u32(0x10900, 0x80000034)
+        core.memory.write_u32(0x10920, 0)
+
+        instructions = core.run_xbe()
+
+        self.assertEqual(instructions, 3)
+        self.assertEqual(core.memory.read_u32(0x10920), 0xFFFFFFFF)
+        self.assertEqual(core.cpu.registers["EAX"], 0xFFFFFFFF)
+        self.assertEqual(core.cpu.registers["ESP"], xbe.stack_address)
+        self.assertTrue(core.cpu.halted)
+
+    def test_run_xbe_emulates_interlocked_increment(self):
+        core = XboxCore(ram_size=256 * 1024)
+        code = bytes.fromhex("B920090100FF1500090100F4")
+        xbe = core.load_xbe(
+            _make_test_xbe(section_data=code, section_virtual_size=16)
+        )
+        core.memory.write_u32(0x10900, 0x80000035)
+        core.memory.write_u32(0x10920, 0xFFFFFFFF)
+
+        instructions = core.run_xbe()
+
+        self.assertEqual(instructions, 3)
+        self.assertEqual(core.memory.read_u32(0x10920), 0)
+        self.assertEqual(core.cpu.registers["EAX"], 0)
+        self.assertEqual(core.cpu.registers["ESP"], xbe.stack_address)
+        self.assertTrue(core.cpu.halted)
+
     def test_trace_xbe_starts_at_entry_point_and_initializes_stack(self):
         core = XboxCore(ram_size=256 * 1024)
         xbe = core.load_xbe(_make_test_xbe())
@@ -552,7 +691,7 @@ class CpuTests(unittest.TestCase):
 
     def test_run_xbe_reports_no_pending_thread_alert(self):
         core = XboxCore(ram_size=256 * 1024)
-        code = bytes.fromhex("B82A000000FF1500090100F4")
+        code = bytes.fromhex("B82A0000006A00FF1500090100F4")
         xbe = core.load_xbe(
             _make_test_xbe(section_data=code, section_virtual_size=16)
         )
@@ -560,7 +699,7 @@ class CpuTests(unittest.TestCase):
 
         instructions = core.run_xbe()
 
-        self.assertEqual(instructions, 3)
+        self.assertEqual(instructions, 4)
         self.assertEqual(core.cpu.registers["EAX"], 0)
         self.assertEqual(core.cpu.registers["ESP"], xbe.stack_address)
         self.assertEqual(core.cpu.eip, xbe.entry_point + len(code))
@@ -599,43 +738,71 @@ class CpuTests(unittest.TestCase):
         with self.assertRaisesRegex(XBEFormatError, "Invalid XBE signature"):
             core.load_xbe(b"\x00" * 0x150)
 
-    def test_lpc_config_write_disables_bios_rom_mappings(self):
+    def test_lpc_config_write_disables_mcpx_overlay_only(self):
         core = XboxCore(ram_size=2 * 1024 * 1024)
-        bios = b"\x90" * 256
+        bios = b"\x11" * 0x10000
+        bootrom = b"\xCC" * MCPX_BOOTROM_SIZE
         core.load_bios(bios)
+        core.load_mcpx_bootrom(bootrom)
+        self.assertEqual(
+            core.memory.read(MCPX_BOOTROM_BASE, MCPX_BOOTROM_SIZE),
+            bootrom,
+        )
+        self.assertEqual(
+            core.memory.read(MCPX_BOOTROM_ALIAS_BASE, MCPX_BOOTROM_SIZE),
+            bootrom,
+        )
+        with self.assertRaisesRegex(MemoryAccessError, "MCPX boot ROM"):
+            core.memory.write(MCPX_BOOTROM_BASE, b"\x00")
         program = bytes.fromhex(
+            "A100FEFFFF"      # Read the overlay at its high physical mapping
+            "A300010000"      # Preserve the physical-mapping value in RAM
+            "A100FE0F00"      # Read the overlay through its real-mode alias
+            "A304010000"      # Preserve the alias value in RAM
             "BAF80C0000"      # MOV EDX, 0xCF8
-            "B880080080"      # MOV EAX, 0x80000880 (LPC config offset 0x80)
+            "B880080080"      # Select LPC configuration offset 0x80
             "EF"              # OUT DX, EAX
             "BAFC0C0000"      # MOV EDX, 0xCFC
-            "B802000000"      # MOV EAX, 2 (disable boot ROM)
+            "B802000000"      # Disable the MCPX boot-ROM overlay
             "EF"              # OUT DX, EAX
-            "A1F0FF0F00"      # MOV EAX, [0x000FFFF0] (now RAM, not BIOS)
+            "A100FEFFFF"      # Read the underlying BIOS at the high mapping
             "F4"              # HLT
         )
         core.load_program(program)
 
-        self.assertEqual(core.run(), 8)
-        self.assertFalse(core.memory._bios_rom_enabled)
-        self.assertFalse(core.memory.is_mapped(BIOS_RESET_VECTOR))
-        self.assertEqual(core.memory.read_u8(0xFFFF0), 0)
-        self.assertEqual(core.cpu.registers["EAX"], 0)
+        self.assertEqual(core.run(), 12)
+        self.assertTrue(core.memory._bios_rom_enabled)
+        self.assertFalse(core.memory._mcpx_bootrom_enabled)
+        self.assertTrue(core.memory.is_mapped(BIOS_RESET_VECTOR))
+        self.assertEqual(core.memory.read_u32(0x100), 0xCCCCCCCC)
+        self.assertEqual(core.memory.read_u32(0x104), 0xCCCCCCCC)
+        self.assertEqual(core.cpu.registers["EAX"], 0x11111111)
+        self.assertEqual(
+            core.memory.read(MCPX_BOOTROM_BASE, MCPX_BOOTROM_SIZE),
+            bios[-MCPX_BOOTROM_SIZE:],
+        )
 
-    def test_reset_restores_bios_rom_and_lpc_configuration(self):
+    def test_reset_restores_mcpx_overlay_and_lpc_configuration(self):
         core = XboxCore(ram_size=2 * 1024 * 1024)
-        core.load_bios(b"\x90" * 256)
+        core.load_bios(b"\x90" * 0x10000)
+        bootrom = b"\xCC" * MCPX_BOOTROM_SIZE
+        core.load_mcpx_bootrom(bootrom)
         disable_program = bytes.fromhex(
             "BAF80C0000B880080080EFBAFC0C0000B802000000EFF4"
         )
         core.load_program(disable_program)
         core.run()
-        self.assertFalse(core.memory._bios_rom_enabled)
+        self.assertFalse(core.memory._mcpx_bootrom_enabled)
 
         core.reset()
 
         self.assertTrue(core.memory._bios_rom_enabled)
+        self.assertTrue(core.memory._mcpx_bootrom_enabled)
         self.assertTrue(core.memory.is_mapped(BIOS_RESET_VECTOR))
-        self.assertEqual(core.memory.read_u8(0xFFFF0), 0x90)
+        self.assertEqual(
+            core.memory.read(MCPX_BOOTROM_ALIAS_BASE, MCPX_BOOTROM_SIZE),
+            bootrom,
+        )
         read_config_program = bytes.fromhex(
             "BAF80C0000"      # MOV EDX, 0xCF8
             "B880080080"      # MOV EAX, 0x80000880

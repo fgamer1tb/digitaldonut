@@ -2,6 +2,11 @@
 
 import struct
 
+if __package__:
+    from .dvd import XboxDVDImage
+else:
+    from dvd import XboxDVDImage
+
 from unicorn import (
     Uc,
     UcError,
@@ -45,6 +50,7 @@ RAM_SIZE = 64 * 1024 * 1024
 ADDRESS_SPACE_SIZE = 1 << 32
 BIOS_RESET_VECTOR = ADDRESS_SPACE_SIZE - 16
 MAX_BIOS_SIZE = 16 * 1024 * 1024
+MCPX_BOOTROM_SIZE = 512
 DEFAULT_XBE_STACK_SIZE = 64 * 1024
 UINT32_MASK = 0xFFFFFFFF
 PAGE_SIZE = 4096
@@ -52,10 +58,13 @@ REAL_MODE_BIOS_END = 0x100000
 REAL_MODE_BIOS_CS = 0xF000
 REAL_MODE_RESET_IP = 0xFFF0
 PENTIUM3_RESET_CR0 = 0x60000010
+MCPX_BOOTROM_BASE = ADDRESS_SPACE_SIZE - MCPX_BOOTROM_SIZE
+MCPX_BOOTROM_ALIAS_BASE = REAL_MODE_BIOS_END - MCPX_BOOTROM_SIZE
 XBOX_PCI_IDENTITIES = (
     (0, 0, 0, 0x10DE, 0x02A5, 0xA1, 0x0600),
     (0, 1, 0, 0x10DE, 0x01B2, 0xB2, 0x0601),
     (0, 1, 1, 0x10DE, 0x01B4, 0xB1, 0x0C05),
+    (0, 9, 0, 0x8086, 0x7010, 0x00, 0x0101),
 )
 XBOX_KERNEL_EXPORT_NAMES = {
     51: "InterlockedCompareExchange",
@@ -189,6 +198,19 @@ XBOX_KERNEL_EXPORT_NAMES = {
     222: "NtReleaseSemaphore",
     223: "NtRemoveIoCompletion",
     224: "NtResumeThread",
+}
+XBOX_KERNEL_THUNK_HANDLERS = {
+    52: (0, None),
+    53: (0, None),
+    101: (0, None),
+    103: (0, 0),
+    121: (0, 0),
+    122: (0, None),
+    155: (4, 0),
+}
+XBOX_KERNEL_INTERLOCKED_THUNK_OPERATIONS = {
+    52: -1,
+    53: 1,
 }
 REGISTER_NAMES = ("EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI")
 UNICORN_REGISTER_IDS = {
@@ -344,6 +366,404 @@ class IOPortBus:
         handlers[1](port, size, value)
 
 
+class ATAPIDVDDrive:
+    """Polling-based ATAPI packet device for a read-only Xbox DVD image."""
+
+    PRIMARY_BASE = 0x1F0
+    CONTROL_PORT = 0x3F6
+    DRIVE_ADDRESS_PORT = 0x3F7
+    STATUS_ERROR = 0x01
+    STATUS_DRQ = 0x08
+    STATUS_SEEK_COMPLETE = 0x10
+    STATUS_READY = 0x40
+    STATUS_IDLE = STATUS_READY | STATUS_SEEK_COMPLETE
+    STATUS_DATA = STATUS_IDLE | STATUS_DRQ
+    STATUS_FAILED = STATUS_IDLE | STATUS_ERROR
+    ERROR_ABORT = 0x04
+    COMMAND_IDENTIFY_PACKET = 0xA1
+    COMMAND_PACKET = 0xA0
+
+    def __init__(self, io_bus):
+        self.io_bus = io_bus
+        self.image = None
+        for offset in range(8):
+            io_bus.register(
+                self.PRIMARY_BASE + offset,
+                read=lambda _port, size, offset=offset: self._read(
+                    offset, size
+                ),
+                write=lambda _port, size, value, offset=offset: self._write(
+                    offset, size, value
+                ),
+            )
+        io_bus.register(
+            self.CONTROL_PORT,
+            read=self._read_control,
+            write=self._write_control,
+        )
+        io_bus.register(
+            self.DRIVE_ADDRESS_PORT,
+            read=lambda _port, size: self._read_drive_address(size),
+            write=lambda _port, size, _value: self._ignore_drive_address_write(
+                size
+            ),
+        )
+        self.reset()
+
+    def insert(self, image):
+        if not isinstance(image, XboxDVDImage):
+            raise TypeError("ATAPI media must be an XboxDVDImage.")
+        previous = self.image
+        self.image = image
+        self.reset()
+        return previous
+
+    def eject(self):
+        previous = self.image
+        self.image = None
+        self.reset()
+        return previous
+
+    def reset(self):
+        self._registers = bytearray(8)
+        self._error = 0
+        self._status = self.STATUS_IDLE
+        self._control = 0
+        self._phase = "idle"
+        self._packet = bytearray()
+        self._data_buffer = b""
+        self._data_position = 0
+        self._response_data = b""
+        self._response_position = 0
+        self._host_transfer_limit = 0xFFFE
+        self._read_lba = 0
+        self._read_blocks_remaining = 0
+        self._read_sector = None
+        self._read_sector_position = 0
+        self._sense_key = 0
+        self._sense_asc = 0
+        self._sense_ascq = 0
+
+    def _read(self, offset, size):
+        if offset == 0:
+            return self._read_data(size)
+        if size != 1:
+            raise IOPortAccessError(
+                f"ATAPI register access must be byte-sized (offset 0x{offset:02X})."
+            )
+        if offset == 1:
+            return self._error
+        if offset == 2:
+            return self._registers[offset]
+        if offset in (3, 4, 5, 6):
+            return self._registers[offset]
+        return self._status
+
+    def _write(self, offset, size, value):
+        if offset == 0:
+            self._write_data(size, value)
+            return
+        if size != 1:
+            raise IOPortAccessError(
+                f"ATAPI register access must be byte-sized (offset 0x{offset:02X})."
+            )
+        if offset == 1:
+            self._registers[offset] = value
+        elif offset in (2, 3, 4, 5, 6):
+            self._registers[offset] = value
+        else:
+            self._execute_ata_command(value)
+
+    def _read_control(self, _port, size):
+        if size != 1:
+            raise IOPortAccessError("ATAPI control access must be byte-sized.")
+        return self._status
+
+    def _write_control(self, _port, size, value):
+        if size != 1:
+            raise IOPortAccessError("ATAPI control access must be byte-sized.")
+        was_reset = bool(self._control & 0x04)
+        self._control = value
+        is_reset = bool(value & 0x04)
+        if is_reset:
+            self._status = 0
+            self._phase = "reset"
+        elif was_reset:
+            self.reset()
+
+    def _read_drive_address(self, size):
+        if size != 1:
+            raise IOPortAccessError("ATAPI drive-address access must be byte-sized.")
+        return 0
+
+    @staticmethod
+    def _ignore_drive_address_write(size):
+        if size != 1:
+            raise IOPortAccessError("ATAPI drive-address access must be byte-sized.")
+
+    def _execute_ata_command(self, command):
+        self._error = 0
+        if command == self.COMMAND_PACKET:
+            self._host_transfer_limit = self._get_host_transfer_limit()
+            self._packet.clear()
+            self._phase = "packet"
+            self._status = self.STATUS_DATA
+            self._registers[2] = 0x01
+            return
+        if command == self.COMMAND_IDENTIFY_PACKET:
+            self._host_transfer_limit = 512
+            self._start_response(self._identify_packet())
+            return
+        self._fail(0x05, 0x20)
+
+    def _write_data(self, size, value):
+        if size not in (1, 2, 4):
+            raise IOPortAccessError("ATAPI data access must be 1, 2, or 4 bytes.")
+        if self._phase != "packet":
+            self._fail(0x05, 0x24)
+            return
+        self._packet.extend(value.to_bytes(size, "little"))
+        if len(self._packet) > 12:
+            self._fail(0x05, 0x24)
+        elif len(self._packet) == 12:
+            self._execute_packet(bytes(self._packet))
+
+    def _read_data(self, size):
+        if size not in (1, 2, 4):
+            raise IOPortAccessError("ATAPI data access must be 1, 2, or 4 bytes.")
+        if not self._data_buffer:
+            return (1 << (size * 8)) - 1
+        end = min(self._data_position + size, len(self._data_buffer))
+        value = self._data_buffer[self._data_position : end]
+        if len(value) < size:
+            value += b"\x00" * (size - len(value))
+        self._data_position = end
+        if self._data_position == len(self._data_buffer):
+            self._finish_data_phase()
+        return int.from_bytes(value, "little")
+
+    def _get_host_transfer_limit(self):
+        value = self._registers[4] | (self._registers[5] << 8)
+        return min(value or 0xFFFE, 0xFFFE)
+
+    def _set_byte_count(self, value):
+        self._registers[4] = value & 0xFF
+        self._registers[5] = (value >> 8) & 0xFF
+
+    def _start_response(self, payload):
+        self._response_data = bytes(payload)
+        self._response_position = 0
+        if not self._response_data:
+            self._complete()
+            return
+        self._start_response_chunk()
+
+    def _start_response_chunk(self):
+        end = min(
+            self._response_position + self._host_transfer_limit,
+            len(self._response_data),
+        )
+        self._data_buffer = self._response_data[self._response_position : end]
+        self._response_position = end
+        self._data_position = 0
+        self._phase = "response"
+        self._registers[2] = 0x02
+        self._set_byte_count(len(self._data_buffer))
+        self._status = self.STATUS_DATA
+
+    def _start_read(self, lba, block_count):
+        if self.image is None:
+            self._fail(0x02, 0x3A)
+            return
+        self._read_lba = lba
+        self._read_blocks_remaining = block_count
+        self._read_sector = None
+        self._read_sector_position = 0
+        if block_count == 0:
+            self._complete()
+        else:
+            self._start_read_chunk()
+
+    def _start_read_chunk(self):
+        if self._read_sector is None or (
+            self._read_sector_position >= len(self._read_sector)
+        ):
+            if self._read_blocks_remaining == 0:
+                self._complete()
+                return
+            try:
+                self._read_sector = self.image.read_sectors(self._read_lba, 1)
+            except (OSError, ValueError):
+                self._fail(0x05, 0x21)
+                return
+            self._read_lba += 1
+            self._read_blocks_remaining -= 1
+            self._read_sector_position = 0
+
+        end = min(
+            self._read_sector_position + self._host_transfer_limit,
+            len(self._read_sector),
+        )
+        self._data_buffer = self._read_sector[self._read_sector_position : end]
+        self._read_sector_position = end
+        self._data_position = 0
+        self._phase = "read"
+        self._registers[2] = 0x02
+        self._set_byte_count(len(self._data_buffer))
+        self._status = self.STATUS_DATA
+
+    def _finish_data_phase(self):
+        self._data_buffer = b""
+        self._data_position = 0
+        if self._phase == "read":
+            self._start_read_chunk()
+        elif self._phase == "response":
+            if self._response_position < len(self._response_data):
+                self._start_response_chunk()
+            else:
+                self._complete()
+
+    def _execute_packet(self, packet):
+        self._packet.clear()
+        command = packet[0]
+        if command == 0x00:
+            if self.image is None:
+                self._fail(0x02, 0x3A)
+            else:
+                self._complete()
+        elif command == 0x03:
+            response = bytearray(18)
+            response[0] = 0x70
+            response[2] = self._sense_key
+            response[7] = 10
+            response[12] = self._sense_asc
+            response[13] = self._sense_ascq
+            self._sense_key = 0
+            self._sense_asc = 0
+            self._sense_ascq = 0
+            self._start_response(response[: packet[4]])
+        elif command == 0x12:
+            response = bytearray(36)
+            response[0] = 0x05
+            response[1] = 0x80
+            response[2] = 0x05
+            response[3] = 0x02
+            response[4] = 31
+            response[8:16] = b"XBOX    "
+            response[16:32] = b"DVD-ROM         "
+            response[32:36] = b"1.0 "
+            self._start_response(response[: packet[4]])
+        elif command == 0x25:
+            if self.image is None:
+                self._fail(0x02, 0x3A)
+            else:
+                last_lba = max(
+                    0,
+                    self.image.size // XboxDVDImage.SECTOR_SIZE - 1,
+                )
+                response = last_lba.to_bytes(4, "big") + (
+                    XboxDVDImage.SECTOR_SIZE.to_bytes(4, "big")
+                )
+                self._start_response(response)
+        elif command == 0x28:
+            lba = int.from_bytes(packet[2:6], "big")
+            block_count = int.from_bytes(packet[7:9], "big")
+            self._start_read(lba, block_count)
+        elif command == 0x43:
+            self._execute_read_toc(packet)
+        elif command == 0x5A:
+            response = bytearray(8)
+            response[0:2] = (6).to_bytes(2, "big")
+            response[2] = 0x70
+            allocation = int.from_bytes(packet[7:9], "big")
+            self._start_response(response[:allocation])
+        elif command in (0x1B, 0x1E):
+            self._complete()
+        else:
+            self._fail(0x05, 0x20)
+
+    def _execute_read_toc(self, packet):
+        if self.image is None:
+            self._fail(0x02, 0x3A)
+            return
+        if packet[2] & 0x0F:
+            self._fail(0x05, 0x24)
+            return
+
+        last_lba = max(
+            0,
+            self.image.size // XboxDVDImage.SECTOR_SIZE - 1,
+        )
+        response = bytearray(20)
+        response[0:2] = (18).to_bytes(2, "big")
+        response[2] = 1
+        response[3] = 1
+        response[5] = 0x14
+        response[6] = 1
+        response[13] = 0x14
+        response[14] = 0xAA
+        if packet[1] & 0x02:
+            self._write_msf_address(response, 8, 0)
+            self._write_msf_address(response, 16, last_lba)
+        else:
+            response[8:12] = (0).to_bytes(4, "big")
+            response[16:20] = last_lba.to_bytes(4, "big")
+        allocation = int.from_bytes(packet[7:9], "big")
+        self._start_response(response[:allocation])
+
+    @staticmethod
+    def _write_msf_address(response, offset, lba):
+        absolute_frame = max(0, lba + 150)
+        minute, frame = divmod(absolute_frame, 75 * 60)
+        second, frame = divmod(frame, 75)
+        response[offset + 1] = min(minute, 255)
+        response[offset + 2] = second
+        response[offset + 3] = frame
+
+    @staticmethod
+    def _identify_packet():
+        response = bytearray(512)
+        struct.pack_into("<H", response, 0, 0x8580)
+        struct.pack_into("<H", response, 98, 0x0200)
+        for offset, text, length in (
+            (54, "DVD-ROM", 40),
+            (46, "1.0", 8),
+            (20, "XBOX", 20),
+        ):
+            encoded = text.ljust(length).encode("ascii")
+            for index in range(0, length, 2):
+                response[offset + index] = encoded[index + 1]
+                response[offset + index + 1] = encoded[index]
+        return response
+
+    def _complete(self):
+        self._phase = "idle"
+        self._data_buffer = b""
+        self._data_position = 0
+        self._response_data = b""
+        self._response_position = 0
+        self._read_blocks_remaining = 0
+        self._read_sector = None
+        self._registers[2] = 0x03
+        self._set_byte_count(0)
+        self._error = 0
+        self._status = self.STATUS_IDLE
+
+    def _fail(self, sense_key, asc):
+        self._sense_key = sense_key
+        self._sense_asc = asc
+        self._sense_ascq = 0
+        self._phase = "idle"
+        self._packet.clear()
+        self._data_buffer = b""
+        self._response_data = b""
+        self._read_blocks_remaining = 0
+        self._read_sector = None
+        self._registers[2] = 0x03
+        self._error = self.ERROR_ABORT
+        self._status = self.STATUS_FAILED
+
+
 class I2CDevice:
     """Minimal byte-addressable I2C/SMBus device."""
 
@@ -375,10 +795,20 @@ class SMBusController:
     REGION_SIZE = 32
     STATUS = 0x00
     CONTROL = 0x02
-    COMMAND = 0x03
     ADDRESS = 0x04
-    DATA0 = 0x05
-    DATA1 = 0x06
+    DATA0 = 0x06
+    DATA1 = 0x07
+    COMMAND = 0x08
+    BLOCK_DATA = 0x09
+    CONTROL_PROTOCOL_MASK = 0x07
+    CONTROL_START = 0x08
+    CONTROL_ABORT = 0x20
+    CONTROL_READ_MASK = 0x1F
+    PROTOCOL_BYTE_DATA = 0x02
+    STATUS_ABORT = 0x01
+    STATUS_PROTOCOL_ERROR = 0x04
+    STATUS_HOST_CYCLE = 0x10
+    STATUS_CLEAR_MASK = 0x37
 
     def __init__(self, io_bus):
         self.io_bus = io_bus
@@ -411,6 +841,8 @@ class SMBusController:
             raise IOPortAccessError(
                 f"SMBus register access must be byte-sized (offset 0x{offset:02X})."
             )
+        if offset == self.CONTROL:
+            return self.registers[offset] & self.CONTROL_READ_MASK
         return self.registers[offset]
 
     def _write(self, offset, size, value):
@@ -418,19 +850,36 @@ class SMBusController:
             raise IOPortAccessError(
                 f"SMBus register access must be byte-sized (offset 0x{offset:02X})."
             )
+        if offset == self.STATUS:
+            self.registers[offset] = (
+                0
+                if value & self.STATUS_CLEAR_MASK
+                else self.STATUS_HOST_CYCLE
+            )
+            return
+
         self.registers[offset] = value
-        if offset == self.CONTROL and value & 0x40:
-            self._execute_transaction()
+        if offset == self.CONTROL:
+            if value & self.CONTROL_ABORT:
+                self.registers[self.STATUS] |= self.STATUS_ABORT
+            if value & self.CONTROL_START:
+                self._execute_transaction()
 
     def _execute_transaction(self):
+        protocol = (
+            self.registers[self.CONTROL] & self.CONTROL_PROTOCOL_MASK
+        )
+        if protocol != self.PROTOCOL_BYTE_DATA:
+            self.registers[self.STATUS] |= self.STATUS_PROTOCOL_ERROR
+            return
+
         address_byte = self.registers[self.ADDRESS]
         device_address = (address_byte >> 1) & 0x7F
         is_read = bool(address_byte & 1)
         device = self.devices.get(device_address)
 
         if device is None:
-            self.registers[self.STATUS] = 0x44
-            self.registers[self.CONTROL] &= ~0x40
+            self.registers[self.STATUS] |= self.STATUS_PROTOCOL_ERROR
             return
 
         command = self.registers[self.COMMAND]
@@ -440,11 +889,10 @@ class SMBusController:
             else:
                 device.write_byte(command, self.registers[self.DATA0])
         except ValueError:
-            self.registers[self.STATUS] = 0x44
-        else:
-            self.registers[self.STATUS] = 0x02
-        finally:
-            self.registers[self.CONTROL] &= ~0x40
+            self.registers[self.STATUS] |= self.STATUS_PROTOCOL_ERROR
+            return
+
+        self.registers[self.STATUS] |= self.STATUS_HOST_CYCLE
 
 
 class PCIConfigMechanism1:
@@ -593,8 +1041,20 @@ class Memory:
         self._rom_alias_base = None
         self._rom_alias_data = None
         self._bios_rom_enabled = True
+        self._mcpx_bootrom_base = MCPX_BOOTROM_BASE
+        self._mcpx_bootrom_alias_base = MCPX_BOOTROM_ALIAS_BASE
+        self._mcpx_bootrom_data = None
+        self._mcpx_bootrom_enabled = True
         self._xbe_page_permissions = {}
         self._write_observers = []
+
+    def _mcpx_bootrom_is_active(self):
+        return (
+            self._bios_rom_enabled
+            and self._mcpx_bootrom_enabled
+            and self._rom_data is not None
+            and self._mcpx_bootrom_data is not None
+        )
 
     def add_write_observer(self, observer):
         self._write_observers.append(observer)
@@ -610,6 +1070,11 @@ class Memory:
     def is_mapped(self, address):
         if not isinstance(address, int) or not 0 <= address < ADDRESS_SPACE_SIZE:
             return False
+        if self._mcpx_bootrom_is_active() and (
+            self._mcpx_bootrom_alias_base <= address < REAL_MODE_BIOS_END
+            or self._mcpx_bootrom_base <= address < ADDRESS_SPACE_SIZE
+        ):
+            return True
         if (
             self._bios_rom_enabled
             and self._rom_alias_data is not None
@@ -631,11 +1096,45 @@ class Memory:
         cursor = address
         while cursor < end:
             if (
+                self._mcpx_bootrom_is_active()
+                and self._mcpx_bootrom_alias_base
+                <= cursor
+                < REAL_MODE_BIOS_END
+            ):
+                next_address = min(end, REAL_MODE_BIOS_END)
+                offset = cursor - self._mcpx_bootrom_alias_base
+                result.extend(
+                    self._mcpx_bootrom_data[
+                        offset : offset + next_address - cursor
+                    ]
+                )
+            elif (
+                self._mcpx_bootrom_is_active()
+                and self._mcpx_bootrom_base
+                <= cursor
+                < ADDRESS_SPACE_SIZE
+            ):
+                next_address = min(end, ADDRESS_SPACE_SIZE)
+                offset = cursor - self._mcpx_bootrom_base
+                result.extend(
+                    self._mcpx_bootrom_data[
+                        offset : offset + next_address - cursor
+                    ]
+                )
+            elif (
                 self._bios_rom_enabled
                 and self._rom_alias_data is not None
                 and self._rom_alias_base <= cursor < REAL_MODE_BIOS_END
             ):
                 next_address = min(end, REAL_MODE_BIOS_END)
+                if (
+                    self._mcpx_bootrom_is_active()
+                    and cursor < self._mcpx_bootrom_alias_base
+                ):
+                    next_address = min(
+                        next_address,
+                        self._mcpx_bootrom_alias_base,
+                    )
                 offset = cursor - self._rom_alias_base
                 result.extend(
                     self._rom_alias_data[offset : offset + next_address - cursor]
@@ -646,6 +1145,11 @@ class Memory:
                 and self._rom_base <= cursor < self._rom_base + len(self._rom_data)
             ):
                 next_address = min(end, self._rom_base + len(self._rom_data))
+                if (
+                    self._mcpx_bootrom_is_active()
+                    and cursor < self._mcpx_bootrom_base
+                ):
+                    next_address = min(next_address, self._mcpx_bootrom_base)
                 offset = cursor - self._rom_base
                 result.extend(self._rom_data[offset : offset + next_address - cursor])
             elif cursor < self.size:
@@ -668,6 +1172,17 @@ class Memory:
         payload = bytes(data)
         self._validate_range(address, len(payload))
         end = address + len(payload)
+        if self._mcpx_bootrom_is_active() and (
+            (
+                address < REAL_MODE_BIOS_END
+                and end > self._mcpx_bootrom_alias_base
+            )
+            or (
+                address < ADDRESS_SPACE_SIZE
+                and end > self._mcpx_bootrom_base
+            )
+        ):
+            raise MemoryAccessError("Mapped MCPX boot ROM is read-only.")
         if (
             self._bios_rom_enabled
             and self._rom_alias_data is not None
@@ -708,20 +1223,45 @@ class Memory:
         rom_data = bytes(image)
         if not rom_data:
             raise ValueError("ROM image cannot be empty.")
+        if self._mcpx_bootrom_data is not None and len(rom_data) < MCPX_BOOTROM_SIZE:
+            raise ValueError(
+                "BIOS image must contain at least 512 bytes when an MCPX boot ROM is loaded."
+            )
         self._validate_range(address, len(rom_data))
         if address < self.size:
             raise MemoryAccessError("ROM mapping cannot overlap RAM.")
         self._rom_base = address
         self._rom_data = rom_data
         self._bios_rom_enabled = True
+        self._mcpx_bootrom_enabled = True
         alias_data = rom_data[-REAL_MODE_BIOS_END:]
         self._rom_alias_base = REAL_MODE_BIOS_END - len(alias_data)
         self._rom_alias_data = alias_data
+
+    def map_mcpx_bootrom(self, image):
+        if not isinstance(image, (bytes, bytearray, memoryview)):
+            raise TypeError("MCPX boot ROM image must be bytes-like.")
+        bootrom_data = bytes(image)
+        if len(bootrom_data) != MCPX_BOOTROM_SIZE:
+            raise ValueError(
+                f"MCPX boot ROM image must be exactly {MCPX_BOOTROM_SIZE} bytes."
+            )
+        if self._rom_data is not None and len(self._rom_data) < MCPX_BOOTROM_SIZE:
+            raise ValueError(
+                "BIOS image must contain at least 512 bytes to map an MCPX boot ROM."
+            )
+        self._mcpx_bootrom_data = bootrom_data
+        self._mcpx_bootrom_enabled = True
 
     def set_bios_rom_enabled(self, enabled):
         if not isinstance(enabled, bool):
             raise TypeError("BIOS ROM enabled state must be a boolean.")
         self._bios_rom_enabled = enabled
+
+    def set_mcpx_bootrom_enabled(self, enabled):
+        if not isinstance(enabled, bool):
+            raise TypeError("MCPX boot ROM enabled state must be a boolean.")
+        self._mcpx_bootrom_enabled = enabled
 
     def set_xbe_section_permissions(self, sections):
         page_permissions = {}
@@ -942,13 +1482,10 @@ class UnicornCPU:
             self.memory._rom_alias_base,
             id(self.memory._rom_alias_data),
             self.memory._bios_rom_enabled,
-            tuple(sorted(self.memory._xbe_page_permissions.items())),
-        ) if self.memory._rom_data is not None else (
-            None,
-            None,
-            None,
-            None,
-            self.memory._bios_rom_enabled,
+            self.memory._mcpx_bootrom_base,
+            self.memory._mcpx_bootrom_alias_base,
+            id(self.memory._mcpx_bootrom_data),
+            self.memory._mcpx_bootrom_enabled,
             tuple(sorted(self.memory._xbe_page_permissions.items())),
         )
         if rom_identity == self._rom_identity:
@@ -1022,6 +1559,13 @@ class UnicornCPU:
             alias_page[
                 alias_offset : alias_offset + len(self.memory._rom_alias_data)
             ] = self.memory._rom_alias_data
+            if self.memory._mcpx_bootrom_is_active():
+                bootrom_offset = (
+                    self.memory._mcpx_bootrom_alias_base - alias_start
+                )
+                alias_page[
+                    bootrom_offset : bootrom_offset + MCPX_BOOTROM_SIZE
+                ] = self.memory._mcpx_bootrom_data
             self.engine.mem_map(alias_start, alias_size, UC_PROT_ALL)
             self.engine.mem_write(alias_start, bytes(alias_page))
             self.engine.mem_protect(
@@ -1042,6 +1586,11 @@ class UnicornCPU:
             rom_page[
                 rom_offset : rom_offset + len(self.memory._rom_data)
             ] = self.memory._rom_data
+            if self.memory._mcpx_bootrom_is_active():
+                bootrom_offset = self.memory._mcpx_bootrom_base - rom_start
+                rom_page[
+                    bootrom_offset : bootrom_offset + MCPX_BOOTROM_SIZE
+                ] = self.memory._mcpx_bootrom_data
             self.engine.mem_map(rom_start, rom_size, UC_PROT_ALL)
             self.engine.mem_write(rom_start, bytes(rom_page))
             self.engine.mem_protect(
@@ -1129,9 +1678,15 @@ class UnicornCPU:
 
     def _on_port_out(self, engine, port, size, value, _user_data):
         try:
-            bios_rom_enabled = self.memory._bios_rom_enabled
+            rom_mapping_enabled = (
+                self.memory._bios_rom_enabled,
+                self.memory._mcpx_bootrom_enabled,
+            )
             self.io_bus.write(port, size, value)
-            if self.memory._bios_rom_enabled != bios_rom_enabled:
+            if (
+                self.memory._bios_rom_enabled,
+                self.memory._mcpx_bootrom_enabled,
+            ) != rom_mapping_enabled:
                 self._mapping_dirty = True
         except IOPortAccessError as error:
             self._io_error = error
@@ -1300,6 +1855,7 @@ class XboxCore:
         self.memory = Memory(ram_size)
         self.io_bus = IOPortBus()
         self.smbus = SMBusController(self.io_bus)
+        self.dvd_drive = ATAPIDVDDrive(self.io_bus)
         self.eeprom = I2CDevice(
             self.EEPROM_ADDRESS,
             b"\x00" * self.EEPROM_SIZE,
@@ -1311,6 +1867,7 @@ class XboxCore:
         self._bios_cpu = None
         self.bios_base = None
         self.bios_size = 0
+        self.mcpx_bootrom_size = 0
         self.xbe = None
         self._xbe_execution_started = False
 
@@ -1329,6 +1886,9 @@ class XboxCore:
             config[2:4] = device_id.to_bytes(2, "little")
             config[8] = revision
             config[10:12] = class_code.to_bytes(2, "little")
+            if (bus, device, function) == (0, 9, 0):
+                config[4:6] = (0x0001).to_bytes(2, "little")
+                config[9] = 0x80
             if (bus, device, function) == (0, 1, 1):
                 config[0x14:0x18] = (
                     self.smbus.BASE_PORT | 1
@@ -1347,10 +1907,10 @@ class XboxCore:
 
     def _write_lpc_config(self, offset, _size, value):
         if offset == 0x80 and value & 0x02:
-            self.memory.set_bios_rom_enabled(False)
+            self.memory.set_mcpx_bootrom_enabled(False)
 
     def _reset_lpc(self):
-        self.memory.set_bios_rom_enabled(True)
+        self.memory.set_mcpx_bootrom_enabled(True)
 
     def load_program(self, program, address=0):
         self.memory.write(address, program)
@@ -1366,11 +1926,17 @@ class XboxCore:
         if len(bios_image) > MAX_BIOS_SIZE:
             raise ValueError(f"BIOS image cannot exceed {MAX_BIOS_SIZE // (1024 * 1024)} MiB.")
 
-        self.bios_base = ADDRESS_SPACE_SIZE - len(bios_image)
-        self.memory.map_rom(self.bios_base, bios_image)
+        bios_base = ADDRESS_SPACE_SIZE - len(bios_image)
+        self.memory.map_rom(bios_base, bios_image)
+        self.bios_base = bios_base
         self.bios_size = len(bios_image)
         self.reset()
         return BIOS_RESET_VECTOR
+
+    def load_mcpx_bootrom(self, image):
+        self.memory.map_mcpx_bootrom(image)
+        self.mcpx_bootrom_size = MCPX_BOOTROM_SIZE
+        self.reset()
 
     def load_eeprom(self, image):
         if not isinstance(image, (bytes, bytearray, memoryview)):
@@ -1381,6 +1947,21 @@ class XboxCore:
                 f"Xbox EEPROM image must be exactly {self.EEPROM_SIZE} bytes."
             )
         self.eeprom.data[:] = payload
+
+    def load_dvd_image(self, path):
+        image = XboxDVDImage(path)
+        previous = self.dvd_drive.insert(image)
+        if previous is not None:
+            previous.close()
+        return image
+
+    def unload_dvd_image(self):
+        image = self.dvd_drive.eject()
+        if image is not None:
+            image.close()
+
+    def close(self):
+        self.unload_dvd_image()
 
     def save_eeprom(self):
         return bytes(self.eeprom.data)
@@ -1586,6 +2167,7 @@ class XboxCore:
             entry_point = BIOS_RESET_VECTOR if self.bios_base is not None else 0
         self.pci.reset()
         self.smbus.reset()
+        self.dvd_drive.reset()
         self.cpu.reset(entry_point)
         self._xbe_execution_started = False
         if self._bios_cpu is not None:
@@ -1616,6 +2198,27 @@ class XboxCore:
         self.start_xbe()
         return self.cpu.trace(max_instructions)
 
+    def _dispatch_xbe_kernel_thunk(self, thunk):
+        handler = XBOX_KERNEL_THUNK_HANDLERS.get(thunk.ordinal)
+        if handler is None:
+            return False
+
+        argument_bytes, return_value = handler
+        stack_pointer = self.cpu.registers["ESP"]
+        return_address = self.memory.read_u32(stack_pointer)
+        operation = XBOX_KERNEL_INTERLOCKED_THUNK_OPERATIONS.get(thunk.ordinal)
+        if operation is not None:
+            address = self.cpu.registers["ECX"]
+            return_value = (
+                self.memory.read_u32(address) + operation
+            ) & UINT32_MASK
+            self.memory.write_u32(address, return_value)
+        if return_value is not None:
+            self.cpu.registers["EAX"] = return_value
+        self.cpu.registers["ESP"] = stack_pointer + 4 + argument_bytes
+        self.cpu.eip = return_address
+        return True
+
     def run_xbe(self, max_instructions=10000):
         if self.xbe is None:
             raise ValueError("Load an XBE before running it.")
@@ -1643,13 +2246,7 @@ class XboxCore:
                 )
                 if thunk is None:
                     raise
-                if thunk.ordinal in (101, 103, 121, 122, 155):
-                    stack_pointer = self.cpu.registers["ESP"]
-                    return_address = self.memory.read_u32(stack_pointer)
-                    if thunk.ordinal in (103, 121, 155):
-                        self.cpu.registers["EAX"] = 0
-                    self.cpu.registers["ESP"] = stack_pointer + 4
-                    self.cpu.eip = return_address
+                if self._dispatch_xbe_kernel_thunk(thunk):
                     if instructions_executed >= max_instructions:
                         raise ExecutionLimitError(
                             f"CPU did not halt within {max_instructions} instructions."

@@ -5,6 +5,7 @@ from tkinter import filedialog, messagebox
 if __package__:
     from .core import (
         BIOS_RESET_VECTOR,
+        MCPX_BOOTROM_SIZE,
         MAX_BIOS_SIZE,
         CPUExecutionError,
         ExecutionLimitError,
@@ -16,6 +17,7 @@ if __package__:
 else:
         from core import (
             BIOS_RESET_VECTOR,
+            MCPX_BOOTROM_SIZE,
             MAX_BIOS_SIZE,
             CPUExecutionError,
             ExecutionLimitError,
@@ -58,6 +60,8 @@ class OriginalXboxEmulatorUI(tk.Tk):
         self.program_image = None
         self.program_step_started = False
         self.bios_path = None
+        self.mcpx_bootrom_path = None
+        self.dvd_path = None
         self.eeprom_path = None
         self.xbe_path = None
         self.powered_on = False
@@ -79,19 +83,21 @@ class OriginalXboxEmulatorUI(tk.Tk):
 
         self.program_var = tk.StringVar(value="No program selected")
         self.bios_var = tk.StringVar(value="No BIOS loaded")
+        self.mcpx_bootrom_var = tk.StringVar(value="MCPX boot ROM: not loaded")
+        self.dvd_var = tk.StringVar(value="DVD: No image loaded")
         self.eeprom_var = tk.StringVar(value="EEPROM: 256-byte blank")
         self.screen_var = tk.StringVar(
             value="CPU/MEMORY CORE READY\nLoad a BIOS image or run the built-in CPU test"
         )
         self.status_var = tk.StringVar(
-            value="Pentium III-class x86 engine; Xbox BIOS boot is not supported yet."
+            value="Xbox BIOS boot is incomplete; BIOS and DVD images are user-supplied."
         )
 
         self._create_menu()
         self._create_layout()
         self.bind_all("<KeyPress>", self._on_key_press)
         self.bind_all("<KeyRelease>", self._on_key_release)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.protocol("WM_DELETE_WINDOW", self.close)
         self.update_idletasks()
         width, height = 960, 680
         x = (self.winfo_screenwidth() - width) // 2
@@ -102,6 +108,14 @@ class OriginalXboxEmulatorUI(tk.Tk):
         menu_bar = tk.Menu(self)
         file_menu = tk.Menu(menu_bar, tearoff=False)
         file_menu.add_command(label="Load BIOS Image...", command=self.select_bios)
+        file_menu.add_command(
+            label="Load MCPX Boot ROM...",
+            command=self.select_mcpx_bootrom,
+        )
+        file_menu.add_command(
+            label="Load Xbox DVD Image...",
+            command=self.select_dvd,
+        )
         file_menu.add_command(label="Load Xbox EEPROM...", command=self.select_eeprom)
         file_menu.add_command(label="Save Xbox EEPROM...", command=self.save_eeprom)
         file_menu.add_command(label="Select Homebrew/Test File...", command=self.select_program)
@@ -118,7 +132,7 @@ class OriginalXboxEmulatorUI(tk.Tk):
             command=self.step_selected_program,
         )
         file_menu.add_separator()
-        file_menu.add_command(label="Exit", command=self.destroy)
+        file_menu.add_command(label="Exit", command=self.close)
         menu_bar.add_cascade(label="File", menu=file_menu)
 
         help_menu = tk.Menu(menu_bar, tearoff=False)
@@ -214,6 +228,18 @@ class OriginalXboxEmulatorUI(tk.Tk):
         ).pack(side="left")
         tk.Button(
             second_button_row,
+            text="Load MCPX Boot ROM",
+            command=self.select_mcpx_bootrom,
+            bg="#304333",
+            fg=COLORS["text"],
+            activebackground="#426449",
+            font=("Arial", 10, "bold"),
+            relief="flat",
+            padx=10,
+            pady=6,
+        ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            second_button_row,
             text="Trace BIOS",
             command=self.trace_bios,
             bg="#304333",
@@ -272,6 +298,18 @@ class OriginalXboxEmulatorUI(tk.Tk):
             padx=10,
             pady=6,
         ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            third_button_row,
+            text="Load DVD",
+            command=self.select_dvd,
+            bg="#304333",
+            fg=COLORS["text"],
+            activebackground="#426449",
+            font=("Arial", 10, "bold"),
+            relief="flat",
+            padx=10,
+            pady=6,
+        ).pack(side="left")
         tk.Button(
             third_button_row,
             text="Load EEPROM",
@@ -335,6 +373,24 @@ class OriginalXboxEmulatorUI(tk.Tk):
         tk.Label(
             file_status,
             textvariable=self.program_var,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Arial", 9),
+            anchor="e",
+            wraplength=700,
+        ).pack(fill="x")
+        tk.Label(
+            file_status,
+            textvariable=self.mcpx_bootrom_var,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("Arial", 9),
+            anchor="e",
+            wraplength=700,
+        ).pack(fill="x")
+        tk.Label(
+            file_status,
+            textvariable=self.dvd_var,
             bg=COLORS["panel"],
             fg=COLORS["muted"],
             font=("Arial", 9),
@@ -558,6 +614,72 @@ class OriginalXboxEmulatorUI(tk.Tk):
             "16-bit BIOS tracing is available."
         )
 
+    def select_mcpx_bootrom(self):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Select an MCPX boot ROM image you are legally entitled to use",
+            filetypes=(
+                ("MCPX boot ROM images", "*.bin *.rom"),
+                ("All files", "*.*"),
+            ),
+        )
+        if not path:
+            return
+
+        try:
+            with open(path, "rb") as bootrom_file:
+                bootrom_image = bootrom_file.read(MCPX_BOOTROM_SIZE + 1)
+            self.core.load_mcpx_bootrom(bootrom_image)
+        except (OSError, TypeError, ValueError) as error:
+            messagebox.showerror(
+                "MCPX Boot ROM Load Error",
+                str(error),
+                parent=self,
+            )
+            self.status_var.set("MCPX boot ROM load failed.")
+            return
+
+        self.mcpx_bootrom_path = path
+        self.mcpx_bootrom_var.set(
+            f"MCPX boot ROM: {os.path.basename(path)}"
+        )
+        self.screen_var.set(
+            f"MCPX BOOT ROM MAPPED\n{MCPX_BOOTROM_SIZE} bytes\n"
+            "LPC configuration can disable its overlay"
+        )
+        self.status_var.set(
+            "MCPX boot ROM mapped separately from the main BIOS."
+        )
+
+    def select_dvd(self):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Select a raw Xbox DVD image you are legally entitled to use",
+            filetypes=(
+                ("Xbox DVD images", "*.iso *.xiso"),
+                ("All files", "*.*"),
+            ),
+        )
+        if not path:
+            return
+
+        try:
+            self.core.load_dvd_image(path)
+        except (OSError, TypeError, ValueError) as error:
+            messagebox.showerror("DVD Image Load Error", str(error), parent=self)
+            self.status_var.set("DVD image load failed.")
+            return
+
+        self.dvd_path = path
+        self.dvd_var.set(f"DVD: {os.path.basename(path)}")
+        self.screen_var.set(
+            f"DVD IMAGE MOUNTED\n{os.path.basename(path)}\n"
+            "Read-only ATAPI drive"
+        )
+        self.status_var.set(
+            "Raw Xbox DVD image mounted; full BIOS boot is not yet supported."
+        )
+
     def select_eeprom(self):
         path = filedialog.askopenfilename(
             parent=self,
@@ -612,9 +734,21 @@ class OriginalXboxEmulatorUI(tk.Tk):
 
     def _ready_screen(self):
         if self.bios_path is not None:
+            dvd_status = (
+                f"\nDVD image: {os.path.basename(self.dvd_path)}"
+                if self.dvd_path is not None
+                else "\nDVD image: none"
+            )
+            bootrom_status = (
+                f"\nMCPX boot ROM: {os.path.basename(self.mcpx_bootrom_path)}"
+                if self.mcpx_bootrom_path is not None
+                else "\nMCPX boot ROM: none"
+            )
             return (
                 f"BIOS MAPPED READ-ONLY\nReset vector: 0x{BIOS_RESET_VECTOR:08X}\n"
                 "BIOS trace starts in 16-bit reset mode"
+                f"{dvd_status}"
+                f"{bootrom_status}"
             )
         return "CPU/MEMORY CORE READY\nRun the built-in CPU test"
 
@@ -650,8 +784,12 @@ class OriginalXboxEmulatorUI(tk.Tk):
             else:
                 self.status_var.set(
                     f"CPU reset to BIOS vector 0x{BIOS_RESET_VECTOR:08X}; "
-                    "Xbox BIOS boot is not supported."
+                    "full Xbox BIOS boot is not yet supported."
                 )
+
+    def close(self):
+        self.core.close()
+        self.destroy()
 
     def run_core_test(self):
         if not self.powered_on:
@@ -1122,7 +1260,9 @@ class OriginalXboxEmulatorUI(tk.Tk):
             "execution and single-stepping are available from the reset vector. "
             "Xbox PCI identities and LPC boot-ROM control are partially implemented, "
             "and the SMBus controller has a synthetic I/O and EEPROM model with "
-            "256-byte EEPROM load/save support. "
+            "256-byte EEPROM load/save support. The separate MCPX boot-ROM overlay "
+            "can be loaded and controlled through LPC configuration. A read-only "
+            "ATAPI PIO drive can read raw Xbox DVD images using XDVDFS. "
             "XBE loading and execution are partial, with only a small number of "
             "kernel exports implemented. A complete BIOS boot, Xbox runtime loading, "
             "graphics, audio, and most chipset behavior are not implemented.",

@@ -208,7 +208,9 @@ class Order(tk.Toplevel):
             "Caramel Drizzle": 0.75,
             "Oreo Crumbs": 0.75,
         }
+        column_count = 5
         self.cart = []
+        self.returned_selections = []
         self.cart_window = None
         self.cart_listbox = None
         self.cart_total_label = None
@@ -217,89 +219,137 @@ class Order(tk.Toplevel):
         self.original_image = PhotoImage(file=image_path)
         self.image = self.original_image.zoom(2, 2).subsample(3, 3)
         header_frame = tk.Frame(self.content_frame, bg="light blue")
-        header_frame.grid(row=0, column=0, columnspan=4, sticky="ew", padx=5, pady=3)
+        header_frame.grid(
+            row=0,
+            column=0,
+            columnspan=column_count,
+            sticky="ew",
+            padx=5,
+            pady=3,
+        )
         self.image_label = tk.Label(header_frame, image=self.image, bg="light blue")
         self.image_label.pack(anchor="center")
-        tk.Label(self.content_frame, text="Select Flavors and Toppings", bg="light blue",
-                 font=("Arial", 11, "bold")).grid(
-            row=1, column=0, columnspan=4, sticky="W", padx=10, pady=(2, 5)
+        tk.Label(
+            self.content_frame,
+            text="Select Donuts",
+            bg="light blue",
+            font=("Arial", 11, "bold"),
+        ).grid(
+            row=1,
+            column=0,
+            columnspan=column_count,
+            sticky="W",
+            padx=10,
+            pady=(2, 5),
         )
         tk.Label(
             self.content_frame,
-            text="For each topping, select every flavor it goes on. The topping is charged for each donut of those flavors.",
+            text=(
+                "Select flavors and quantities, then choose which flavor "
+                "each selected topping is for. "
+                "Toppings are spread across the selected donuts when possible; "
+                "a donut can still receive multiple toppings."
+            ),
             bg="light blue",
             font=("Arial", 9),
-            wraplength=650,
+            wraplength=620,
             justify="left",
-        ).grid(row=2, column=0, columnspan=4, sticky="w", padx=10, pady=(0, 4))
+        ).grid(
+            row=2,
+            column=0,
+            columnspan=column_count,
+            sticky="w",
+            padx=10,
+            pady=(0, 4),
+        )
 
-        self.flavor_vars = {}
-        self.flavor_quantity_vars = {}
         tk.Label(self.content_frame, text="Flavors", bg="light blue", font=("Arial", 10, "bold")).grid(
             row=3, column=0, sticky="W", padx=10
         )
         tk.Label(self.content_frame, text="Qty", bg="light blue", font=("Arial", 9, "bold")).grid(
             row=3, column=1, sticky="W", padx=5
         )
+        tk.Label(
+            self.content_frame,
+            text="Toppings",
+            bg="light blue",
+            font=("Arial", 10, "bold"),
+        ).grid(row=3, column=2, sticky="w", padx=10)
+        tk.Label(
+            self.content_frame,
+            text="Qty",
+            bg="light blue",
+            font=("Arial", 9, "bold"),
+        ).grid(row=3, column=3, sticky="w", padx=5)
+        tk.Label(
+            self.content_frame,
+            text="Flavor",
+            bg="light blue",
+            font=("Arial", 9, "bold"),
+        ).grid(row=3, column=4, sticky="w", padx=5)
+        self.flavor_vars = {}
+        self.flavor_quantity_vars = {}
         for index, flavor in enumerate(self.flavors):
-            var = tk.IntVar()
+            flavor_var = tk.IntVar()
             tk.Checkbutton(
                 self.content_frame,
                 text=f"{flavor} (${self.flavors[flavor]:.2f})",
-                variable=var,
+                variable=flavor_var,
                 bg="light blue",
             ).grid(
-                row=index + 4, column=0, sticky="W", padx=10, pady=0
+                row=index + 4,
+                column=0,
+                sticky="w",
+                padx=10,
+                pady=0,
             )
-            self.flavor_vars[flavor] = var
+            self.flavor_vars[flavor] = flavor_var
             quantity_var = tk.StringVar(value="1")
-            tk.Spinbox(self.content_frame, from_=1, to=20, textvariable=quantity_var, width=4).grid(
-                row=index + 4, column=1, sticky="W", padx=5
-            )
+            tk.Spinbox(
+                self.content_frame,
+                from_=1,
+                to=20,
+                textvariable=quantity_var,
+                width=4,
+            ).grid(row=index + 4, column=1, sticky="w", padx=5)
             self.flavor_quantity_vars[flavor] = quantity_var
 
         self.topping_vars = {}
-        self.topping_target_vars = {}
-        self.topping_target_labels = {}
-        tk.Label(self.content_frame, text="Toppings", bg="light blue", font=("Arial", 10, "bold")).grid(
-            row=3, column=2, sticky="W", padx=10
-        )
-        tk.Label(self.content_frame, text="Apply to flavors", bg="light blue", font=("Arial", 9, "bold")).grid(
-            row=3, column=3, sticky="W", padx=5
-        )
+        self.topping_quantity_vars = {}
+        self.topping_flavor_vars = {}
         for index, topping in enumerate(self.toppings):
+            row = index + 4
             var = tk.IntVar()
-            tk.Checkbutton(
+            checkbutton = tk.Checkbutton(
                 self.content_frame,
                 text=f"{topping} (${self.toppings[topping]:.2f})",
                 variable=var,
                 bg="light blue",
-            ).grid(
-                row=index + 4, column=2, sticky="W", padx=10, pady=0
             )
+            checkbutton.grid(row=row, column=2, sticky="w", padx=10)
             self.topping_vars[topping] = var
-            target_vars = {flavor: tk.IntVar() for flavor in self.flavors}
-            target_label = tk.StringVar(value="Select flavors")
-            target_menu_button = tk.Menubutton(
+            quantity_var = tk.StringVar(value="1")
+            tk.Spinbox(
                 self.content_frame,
-                textvariable=target_label,
-                width=16,
-                relief="raised",
-                anchor="w",
+                from_=1,
+                to=20,
+                textvariable=quantity_var,
+                width=4,
+            ).grid(row=row, column=3, sticky="w", padx=5)
+            self.topping_quantity_vars[topping] = quantity_var
+            flavor_var = tk.StringVar(value=next(iter(self.flavors)))
+            flavor_menu = tk.OptionMenu(
+                self.content_frame,
+                flavor_var,
+                *self.flavors,
             )
-            target_menu = tk.Menu(target_menu_button, tearoff=False)
-            for flavor, target_var in target_vars.items():
-                target_menu.add_checkbutton(label=flavor, variable=target_var)
-            target_menu_button.configure(menu=target_menu)
-            target_menu_button.grid(
-                row=index + 4, column=3, sticky="ew", padx=5, pady=0
-            )
-            self.topping_target_vars[topping] = target_vars
-            self.topping_target_labels[topping] = target_label
+            flavor_menu.configure(width=14, anchor="w")
+            flavor_menu.grid(row=row, column=4, sticky="w", padx=5)
+            self.topping_flavor_vars[topping] = flavor_var
 
         preview_frame = tk.LabelFrame(
             self.content_frame,
-            text="Selection Preview",
+            text="Order Preview",
             bg="light blue",
             font=("Arial", 10, "bold"),
         )
@@ -307,7 +357,7 @@ class Order(tk.Toplevel):
         preview_frame.grid(
             row=preview_row,
             column=0,
-            columnspan=4,
+            columnspan=column_count,
             sticky="ew",
             padx=10,
             pady=4,
@@ -343,16 +393,10 @@ class Order(tk.Toplevel):
             *self.flavor_vars.values(),
             *self.flavor_quantity_vars.values(),
             *self.topping_vars.values(),
+            *self.topping_quantity_vars.values(),
+            *self.topping_flavor_vars.values(),
         ):
             variable.trace_add("write", self.updateSelectionPreview)
-        for topping, target_vars in self.topping_target_vars.items():
-            for variable in target_vars.values():
-                variable.trace_add(
-                    "write",
-                    lambda *_args, selected_topping=topping: self.updateToppingTargets(
-                        selected_topping
-                    ),
-                )
         self.updateSelectionPreview()
 
         controls_frame = tk.Frame(self, bg="light blue")
@@ -364,23 +408,19 @@ class Order(tk.Toplevel):
         )
         self.cart_button = tk.Button(
             controls_frame,
-            text="🛒 Cart (0)",
+            text="🛒 Cart (0 donuts)",
             command=self.addSelectionsToCart,
-            width=16,
+            width=22,
             font=("Segoe UI Emoji", 10, "bold"),
             **BUTTON_COLORS,
-        )
-        submit_btn = tk.Button(
-            controls_frame, text="Submit Order", command=self.submitOrder, width=16,
-            font=("Arial", 10, "bold"), **BUTTON_COLORS,
         )
         back_btn = tk.Button(
             controls_frame, text="Back", command=self.closePanel, width=16,
             font=("Arial", 10, "bold"), **BUTTON_COLORS,
         )
-        for button in (self.cart_button, submit_btn, back_btn):
+        for button in (self.cart_button, back_btn):
             button.pack(side="left", padx=5)
-        for column in range(4):
+        for column in range(column_count):
             self.content_frame.grid_columnconfigure(column, weight=1)
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
@@ -399,13 +439,50 @@ class Order(tk.Toplevel):
         direction = -1 if event.delta > 0 else 1
         self.content_canvas.yview_scroll(direction, "units")
 
-    def addSelectionsToCart(self):
-        """Adds completed flavor and topping selections when Cart is clicked."""
-        selected_flavors = [flavor for flavor, var in self.flavor_vars.items() if var.get()]
-        selected_toppings = [topping for topping, var in self.topping_vars.items() if var.get()]
+    def _get_toppings_by_flavor(self, selected_flavors):
+        toppings_by_flavor = {
+            flavor: [] for flavor in selected_flavors
+        }
+        for topping, var in self.topping_vars.items():
+            if not var.get():
+                continue
+            flavor = self.topping_flavor_vars[topping].get()
+            if flavor not in toppings_by_flavor:
+                raise ValueError(
+                    f"Select {flavor} in the flavor list for {topping}."
+                )
+            toppings_by_flavor[flavor].append(topping)
+        return toppings_by_flavor
 
-        if not selected_flavors and not selected_toppings:
-            self.openCartWindow()
+    def addSelectionsToCart(self):
+        """Adds the selected flavors and toppings to the cart."""
+        selected_flavors = [
+            flavor for flavor, var in self.flavor_vars.items() if var.get()
+        ]
+        if not selected_flavors:
+            if not any(var.get() for var in self.topping_vars.values()):
+                self.cart.extend(self.returned_selections)
+                self.returned_selections.clear()
+                self.updateCartSummary()
+                self.openCartWindow()
+                return
+            messagebox.showerror(
+                title="Choose a Donut",
+                message="Select at least one flavor before adding toppings.",
+                parent=self,
+            )
+            return
+
+        try:
+            selected_toppings = self._get_toppings_by_flavor(
+                selected_flavors
+            )
+        except ValueError as error:
+            messagebox.showerror(
+                title="Choose a Donut",
+                message=str(error),
+                parent=self,
+            )
             return
 
         quantities = {}
@@ -413,163 +490,318 @@ class Order(tk.Toplevel):
             try:
                 quantity = int(self.flavor_quantity_vars[flavor].get())
             except ValueError:
-                messagebox.showerror(title="Invalid Quantity", message=f"Enter a whole number for {flavor}.")
+                messagebox.showerror(
+                    title="Invalid Quantity",
+                    message=f"Enter a whole-number quantity for {flavor}.",
+                    parent=self,
+                )
                 return
             if not 1 <= quantity <= 20:
-                messagebox.showerror(title="Invalid Quantity", message=f"{flavor} quantity must be between 1 and 20.")
+                messagebox.showerror(
+                    title="Invalid Quantity",
+                    message=f"{flavor} quantity must be between 1 and 20.",
+                    parent=self,
+                )
                 return
             quantities[flavor] = quantity
 
-        topping_assignments = {}
-        for topping in selected_toppings:
-            target_flavors = [
-                flavor
-                for flavor, var in self.topping_target_vars[topping].items()
-                if var.get()
-            ]
-            if not target_flavors or any(flavor not in quantities for flavor in target_flavors):
-                messagebox.showerror(
-                    title="Choose a Donut",
-                    message=f"Choose one or more flavors in the order for {topping}.",
+        topping_quantities = {}
+        try:
+            for flavor in selected_flavors:
+                topping_quantities[flavor] = self._read_topping_quantities(
+                    flavor,
+                    selected_toppings[flavor],
+                    quantities[flavor],
                 )
-                return
-            topping_assignments[topping] = target_flavors
+        except ValueError as error:
+            messagebox.showerror(
+                title="Invalid Topping Quantity",
+                message=str(error),
+                parent=self,
+            )
+            return
 
+        self.cart.extend(self.returned_selections)
+        self.returned_selections.clear()
         for flavor in selected_flavors:
-            self.cart.append({
-                "name": flavor,
-                "price": self.flavors[flavor],
-                "quantity": quantities[flavor],
-                "category": "Flavor",
-            })
-
-        for topping in selected_toppings:
-            for target_flavor in topping_assignments[topping]:
-                self.cart.append({
-                    "name": topping,
-                    "price": self.toppings[topping],
-                    "quantity": quantities[target_flavor],
-                    "category": f"Topping for {target_flavor}",
-                })
+            self.cart.append(
+                {
+                    "flavor": flavor,
+                    "price": self.flavors[flavor],
+                    "quantity": quantities[flavor],
+                    "donuts": self._assign_toppings_to_donuts(
+                        quantities[flavor],
+                        topping_quantities[flavor],
+                    ),
+                }
+            )
 
         self.clearSelections()
         self.updateCartSummary()
+        self.updateSelectionPreview()
         self.openCartWindow()
 
     def clearSelections(self):
         """Clears the completed order selections."""
         for var in self.flavor_vars.values():
             var.set(0)
-        for var in self.topping_vars.values():
-            var.set(0)
         for quantity_var in self.flavor_quantity_vars.values():
             quantity_var.set("1")
-        for topping, target_vars in self.topping_target_vars.items():
-            for target_var in target_vars.values():
-                target_var.set(0)
-            self.topping_target_labels[topping].set("Select flavors")
+        for var in self.topping_vars.values():
+            var.set(0)
+        for quantity_var in self.topping_quantity_vars.values():
+            quantity_var.set("1")
+        for flavor_var in self.topping_flavor_vars.values():
+            flavor_var.set(next(iter(self.flavors)))
 
-    def updateToppingTargets(self, topping):
-        selected_flavors = [
-            flavor
-            for flavor, var in self.topping_target_vars[topping].items()
-            if var.get()
-        ]
-        label = f"{len(selected_flavors)} selected" if selected_flavors else "Select flavors"
-        self.topping_target_labels[topping].set(label)
-        self.updateSelectionPreview()
+    def _read_topping_quantities(
+        self,
+        flavor,
+        selected_toppings,
+        flavor_quantity,
+    ):
+        topping_quantities = {}
+        for topping in selected_toppings:
+            try:
+                quantity = int(self.topping_quantity_vars[topping].get())
+            except ValueError as error:
+                raise ValueError(
+                    f"Enter a whole-number quantity for {topping} "
+                    f"on {flavor} donuts."
+                ) from error
+            if not 1 <= quantity <= 20:
+                raise ValueError(
+                    f"{topping} quantity for {flavor} must be between 1 and 20."
+                )
+            if quantity > flavor_quantity:
+                raise ValueError(
+                    f"{topping} quantity for {flavor} donuts cannot exceed "
+                    f"{flavor_quantity}."
+                )
+            topping_quantities[topping] = quantity
+        return topping_quantities
+
+    def _assign_toppings_to_donuts(self, donut_count, topping_quantities):
+        donuts = [{"toppings": []} for _ in range(donut_count)]
+        for topping, topping_quantity in topping_quantities.items():
+            for _ in range(topping_quantity):
+                donut_index = min(
+                    range(donut_count),
+                    key=lambda index: (len(donuts[index]["toppings"]), index),
+                )
+                donuts[donut_index]["toppings"].append(
+                    {"name": topping, "price": self.toppings[topping]}
+                )
+        return donuts
 
     def updateSelectionPreview(self, *_args):
-        """Refreshes the staged order preview and its estimated subtotal."""
-        selected_flavors = [flavor for flavor, var in self.flavor_vars.items() if var.get()]
-        selected_toppings = [topping for topping, var in self.topping_vars.items() if var.get()]
+        """Refreshes returned cart items and the current order selection."""
+        selected_flavors = [
+            flavor for flavor, var in self.flavor_vars.items() if var.get()
+        ]
         self.selection_preview.delete(0, tk.END)
 
-        if not selected_flavors and not selected_toppings:
-            self.selection_preview.insert(tk.END, "Select flavors and toppings to preview your order.")
-            self.preview_total_label.configure(text="Estimated subtotal: $0.00")
+        donut_count = 0
+        subtotal = 0.0
+        for selection_index, batch in enumerate(
+            self.returned_selections, start=1
+        ):
+            quantity = batch["quantity"]
+            donut_count += quantity
+            flavor_total = batch["price"] * quantity
+            subtotal += flavor_total
+            self.selection_preview.insert(
+                tk.END,
+                f"Saved {selection_index}: {batch['flavor']} x{quantity} "
+                f"{'donut' if quantity == 1 else 'donuts'} "
+                f"- ${flavor_total:.2f}",
+            )
+            for donut_index, donut in enumerate(
+                batch["donuts"], start=1
+            ):
+                if not donut["toppings"]:
+                    continue
+                topping_total = sum(
+                    topping["price"] for topping in donut["toppings"]
+                )
+                subtotal += topping_total
+                topping_names = ", ".join(
+                    topping["name"] for topping in donut["toppings"]
+                )
+                self.selection_preview.insert(
+                    tk.END,
+                    f"  {batch['flavor']} donut {donut_index}: "
+                    f"{topping_names} - ${topping_total:.2f}",
+                )
+
+        if not selected_flavors:
+            if not self.returned_selections:
+                if any(var.get() for var in self.topping_vars.values()):
+                    self.selection_preview.insert(
+                        tk.END,
+                        "Select the assigned flavors for checked toppings.",
+                    )
+                else:
+                    self.selection_preview.insert(
+                        tk.END,
+                        "Select one or more flavors to preview your order.",
+                    )
+            else:
+                self.selection_preview.insert(
+                    tk.END, "Select more flavors or click Cart to continue."
+                )
+            self.preview_total_label.configure(
+                text=(
+                    f"Order: {self._format_donut_count(donut_count)} | "
+                    f"Estimated subtotal: ${subtotal:.2f}"
+                )
+            )
+            return
+
+        try:
+            selected_toppings = self._get_toppings_by_flavor(
+                selected_flavors
+            )
+        except ValueError as error:
+            self.selection_preview.insert(
+                tk.END, f"Invalid topping flavor: {error}"
+            )
+            self.preview_total_label.configure(
+                text="Fix topping flavor choices to calculate the full subtotal"
+            )
             return
 
         quantities = {}
-        subtotal = 0.0
-        has_invalid_selection = False
-
         for flavor in selected_flavors:
             try:
                 quantity = int(self.flavor_quantity_vars[flavor].get())
             except ValueError:
-                self.selection_preview.insert(tk.END, f"{flavor}: enter a whole-number quantity from 1 to 20.")
-                has_invalid_selection = True
+                self.selection_preview.insert(
+                    tk.END,
+                    f"{flavor}: enter a whole-number quantity from 1 to 20.",
+                )
                 continue
             if not 1 <= quantity <= 20:
-                self.selection_preview.insert(tk.END, f"{flavor}: quantity must be from 1 to 20.")
-                has_invalid_selection = True
+                self.selection_preview.insert(
+                    tk.END, f"{flavor}: quantity must be from 1 to 20."
+                )
                 continue
-
             quantities[flavor] = quantity
-            line_total = self.flavors[flavor] * quantity
-            subtotal += line_total
+
+        if len(quantities) != len(selected_flavors):
+            self.preview_total_label.configure(
+                text="Fix quantities to calculate the full order subtotal"
+            )
+            return
+
+        topping_quantities = {}
+        try:
+            for flavor in selected_flavors:
+                topping_quantities[flavor] = self._read_topping_quantities(
+                    flavor,
+                    selected_toppings[flavor],
+                    quantities[flavor],
+                )
+        except ValueError as error:
+            self.selection_preview.insert(
+                tk.END, f"Invalid topping quantity: {error}"
+            )
+            self.preview_total_label.configure(
+                text="Fix topping quantities to calculate the full subtotal"
+            )
+            return
+
+        for flavor in selected_flavors:
+            quantity = quantities[flavor]
+            donut_count += quantity
+            flavor_total = self.flavors[flavor] * quantity
+            subtotal += flavor_total
             self.selection_preview.insert(
                 tk.END,
-                f"{flavor} x{quantity} (${self.flavors[flavor]:.2f} each): ${line_total:.2f}",
+                f"{flavor} x{quantity} "
+                f"{'donut' if quantity == 1 else 'donuts'}: "
+                f"${flavor_total:.2f}",
             )
-
-        for topping in selected_toppings:
-            target_flavors = [
-                flavor
-                for flavor, var in self.topping_target_vars[topping].items()
-                if var.get()
-            ]
-            if not target_flavors:
-                self.selection_preview.insert(
-                    tk.END,
-                    f"{topping}: select one or more flavors.",
-                )
-                has_invalid_selection = True
-                continue
-
-            for target_flavor in target_flavors:
-                if target_flavor not in quantities:
-                    self.selection_preview.insert(
-                        tk.END,
-                        f"{topping} for {target_flavor}: include this flavor in the order.",
-                    )
-                    has_invalid_selection = True
+            donuts = self._assign_toppings_to_donuts(
+                quantity,
+                topping_quantities[flavor],
+            )
+            for donut_index, donut in enumerate(donuts, start=1):
+                if not donut["toppings"]:
                     continue
-                quantity = quantities[target_flavor]
-                line_total = self.toppings[topping] * quantity
-                subtotal += line_total
+                topping_total = sum(
+                    topping["price"] for topping in donut["toppings"]
+                )
+                subtotal += topping_total
+                topping_names = ", ".join(
+                    topping["name"] for topping in donut["toppings"]
+                )
                 self.selection_preview.insert(
                     tk.END,
-                    f"{topping} for {target_flavor} x{quantity} "
-                    f"(${self.toppings[topping]:.2f} each): ${line_total:.2f}",
+                    f"  {flavor} donut {donut_index}: {topping_names} "
+                    f"- ${topping_total:.2f}",
                 )
 
-        if has_invalid_selection:
-            self.preview_total_label.configure(text="Estimated subtotal: complete selections to calculate")
-        else:
-            self.preview_total_label.configure(text=f"Estimated subtotal: ${subtotal:.2f}")
+        self.preview_total_label.configure(
+            text=(
+                f"Order: {self._format_donut_count(donut_count)} | "
+                f"Estimated subtotal: ${subtotal:.2f}"
+            )
+        )
+
+    @staticmethod
+    def _format_donut_count(count):
+        return f"{count} donut" if count == 1 else f"{count} donuts"
+
+    def _cart_donut_count(self):
+        return sum(
+            batch["quantity"]
+            for batch in (*self.returned_selections, *self.cart)
+        )
 
     def updateCartSummary(self):
         """Refreshes the cart button and any open cart window."""
-        item_count = sum(
-            item["quantity"] for item in self.cart if item["category"] == "Flavor"
+        donut_count = self._cart_donut_count()
+        self.cart_button.configure(
+            text=f"🛒 Cart ({self._format_donut_count(donut_count)})"
         )
-        self.cart_button.configure(text=f"🛒 Cart ({item_count})")
 
         if self.cart_window is None or not self.cart_window.winfo_exists():
             return
 
+        self.cart_window.title(
+            f"Your Cart - {self._format_donut_count(donut_count)}"
+        )
         self.cart_listbox.delete(0, tk.END)
         total_cost = 0.0
         if self.cart:
-            for item in self.cart:
-                line_cost = item["price"] * item["quantity"]
-                total_cost += line_cost
+            for batch in self.cart:
+                quantity = batch["quantity"]
+                flavor_total = batch["price"] * quantity
+                total_cost += flavor_total
                 self.cart_listbox.insert(
                     tk.END,
-                    f"{item['category']}: {item['name']} x{item['quantity']} - ${line_cost:.2f}",
+                    f"{batch['flavor']} x{quantity} "
+                    f"{'donut' if quantity == 1 else 'donuts'} "
+                    f"- ${flavor_total:.2f}",
                 )
+                for donut_index, donut in enumerate(
+                    batch["donuts"], start=1
+                ):
+                    if not donut["toppings"]:
+                        continue
+                    topping_total = sum(
+                        topping["price"] for topping in donut["toppings"]
+                    )
+                    total_cost += topping_total
+                    topping_names = ", ".join(
+                        topping["name"] for topping in donut["toppings"]
+                    )
+                    self.cart_listbox.insert(
+                        tk.END,
+                        f"  {batch['flavor']} donut {donut_index}: "
+                        f"{topping_names} - ${topping_total:.2f}",
+                    )
         else:
             self.cart_listbox.insert(tk.END, "Your cart is empty.")
         self.cart_total_label.configure(text=f"Total: ${total_cost:.2f}")
@@ -612,14 +844,24 @@ class Order(tk.Toplevel):
             font=("Arial", 11, "bold"),
         )
         self.cart_total_label.grid(row=2, column=0, sticky="w", padx=12, pady=6)
+        cart_actions = tk.Frame(self.cart_window, bg="light blue")
+        cart_actions.grid(row=2, column=1, padx=12, pady=6, sticky="e")
         tk.Button(
-            self.cart_window,
+            cart_actions,
+            text="Submit Order",
+            command=self.submitOrder,
+            width=12,
+            font=("Arial", 10, "bold"),
+            **BUTTON_COLORS,
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            cart_actions,
             text="Close",
             command=self.closeCartWindow,
             width=12,
             font=("Arial", 10, "bold"),
             **BUTTON_COLORS,
-        ).grid(row=2, column=1, padx=12, pady=6, sticky="e")
+        ).pack(side="left")
 
         self.cart_window.grid_columnconfigure(0, weight=1)
         self.cart_window.grid_rowconfigure(1, weight=1)
@@ -632,6 +874,86 @@ class Order(tk.Toplevel):
         self.cart_window = None
         self.cart_listbox = None
         self.cart_total_label = None
+        if self.cart:
+            self.returned_selections.extend(self.cart)
+            self.cart.clear()
+            self.updateCartSummary()
+            self.updateSelectionPreview()
+
+    def showOrderConfirmation(self, order_summary):
+        dialog = tk.Toplevel(self)
+        dialog.title("Donut Order")
+        dialog.configure(bg="light blue")
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+
+        content = tk.Frame(dialog, bg="light blue", padx=18, pady=16)
+        content.pack(fill="both", expand=True)
+        header = tk.Frame(content, bg="light blue")
+        header.pack(fill="x", pady=(0, 12))
+
+        dialog.donut_image = PhotoImage(
+            file=os.path.join(BASE_DIR, "donutsfinal.gif")
+        ).subsample(3, 3)
+        tk.Label(
+            header,
+            image=dialog.donut_image,
+            bg="light blue",
+        ).pack(side="left", padx=(0, 16))
+
+        title_frame = tk.Frame(header, bg="light blue")
+        title_frame.pack(side="left", fill="both", expand=True)
+        tk.Label(
+            title_frame,
+            text="Thanks for your order!",
+            bg="light blue",
+            fg="#B51F57",
+            font=("Arial", 16, "bold"),
+            anchor="w",
+        ).pack(anchor="w", pady=(12, 4))
+        tk.Label(
+            title_frame,
+            text="Your donuts are ready to enjoy.",
+            bg="light blue",
+            fg="#21131B",
+            font=("Arial", 10),
+            anchor="w",
+        ).pack(anchor="w")
+
+        details_frame = tk.Frame(content, bg="light blue")
+        details_frame.pack(fill="both", expand=True)
+        details = tk.Text(
+            details_frame,
+            height=11,
+            width=62,
+            wrap="word",
+            bg="white",
+            font=("Arial", 10),
+            relief="solid",
+            bd=1,
+            padx=8,
+            pady=6,
+        )
+        details.insert("1.0", order_summary)
+        details.configure(state="disabled")
+        details.pack(side="left", fill="both", expand=True)
+        scrollbar = tk.Scrollbar(details_frame, command=details.yview)
+        scrollbar.pack(side="right", fill="y")
+        details.configure(yscrollcommand=scrollbar.set)
+
+        tk.Button(
+            content,
+            text="OK",
+            command=dialog.destroy,
+            width=12,
+            font=("Arial", 10, "bold"),
+            **BUTTON_COLORS,
+        ).pack(pady=(12, 0), anchor="e")
+
+        center_window(dialog, 600, 420)
+        dialog.grab_set()
+        dialog.wait_window()
 
     def submitOrder(self):
         """Handles the submission of the order and calculates the total price."""
@@ -639,17 +961,39 @@ class Order(tk.Toplevel):
             messagebox.showinfo(title="Order Summary", message="Your cart is empty. Please add items before submitting.")
             return
 
-        order_summary = "You ordered:\n"
+        donut_count = self._cart_donut_count()
+        order_summary = f"You ordered {self._format_donut_count(donut_count)}:\n"
         total_cost = 0.0
 
-        for item in self.cart:
-            item_total = item["price"] * item["quantity"]
-            order_summary += f"- {item['name']} ({item['category']}) x{item['quantity']} - ${item_total:.2f}\n"
-            total_cost += item_total
+        for batch in self.cart:
+            quantity = batch["quantity"]
+            flavor_total = batch["price"] * quantity
+            order_summary += (
+                f"- {batch['flavor']} x{quantity} "
+                f"{'donut' if quantity == 1 else 'donuts'} "
+                f"- ${flavor_total:.2f}\n"
+            )
+            total_cost += flavor_total
+            for donut_index, donut in enumerate(
+                batch["donuts"], start=1
+            ):
+                if not donut["toppings"]:
+                    continue
+                topping_total = sum(
+                    topping["price"] for topping in donut["toppings"]
+                )
+                topping_names = ", ".join(
+                    topping["name"] for topping in donut["toppings"]
+                )
+                order_summary += (
+                    f"  - {batch['flavor']} donut {donut_index}: "
+                    f"{topping_names} - ${topping_total:.2f}\n"
+                )
+                total_cost += topping_total
 
         order_summary += f"\nTotal Cost: ${total_cost:.2f}"
         order_summary += "\n\nThank you for your order, we will now enjoy eating your donuts."
-        messagebox.showinfo(title="Donut Order", message=order_summary, parent=self)
+        self.showOrderConfirmation(order_summary)
         self.destroy()
         self.controller.destroy()
 

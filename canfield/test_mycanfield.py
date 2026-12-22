@@ -23,6 +23,7 @@ class FakeWidget:
 class CanfieldRulesTests(unittest.TestCase):
     def make_game(self):
         game = CanfieldSolitaire.__new__(CanfieldSolitaire)
+        game.draw_count = 1
         game.deck = []
         game.foundation = [[] for _ in range(4)]
         game.tableau = [[] for _ in range(4)]
@@ -115,6 +116,184 @@ class CanfieldRulesTests(unittest.TestCase):
         self.assertEqual(game.waste, [first])
         self.assertEqual(game.score_breakdown["Stock draws"], game.SCORE_DECREMENT_DRAW)
         self.assertEqual(sum(game.score_breakdown.values()), game.score)
+
+    def test_draw_mode_accepts_one_or_three_cards_only(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            game = CanfieldSolitaire(draw_count=3)
+
+        self.assertEqual(game.draw_count, 3)
+        with self.assertRaises(ValueError):
+            CanfieldSolitaire(draw_count=2)
+
+    def test_score_header_shows_the_selected_difficulty(self):
+        gui = CanfieldGUI.__new__(CanfieldGUI)
+        gui.game = self.make_game()
+        gui.game.draw_count = 3
+        gui.score_label = FakeWidget()
+
+        gui.update_score()
+
+        self.assertIn("DIFFICULTY  DRAW 3", gui.score_label.options["text"])
+
+    def test_no_moves_advice_is_shown_once_for_a_stuck_position(self):
+        gui = CanfieldGUI.__new__(CanfieldGUI)
+        gui.game = self.make_game()
+        gui.deal_animation_active = False
+        gui.stock_cycle_has_legal_move = False
+        gui.no_moves_prompt_state = None
+        gui.game_over = False
+        gui.root = object()
+
+        with patch("canfield.mycanfield.messagebox.showinfo") as showinfo:
+            gui.maybe_prompt_no_moves()
+            gui.maybe_prompt_no_moves()
+
+        showinfo.assert_called_once()
+        self.assertIn("Start a new game", showinfo.call_args.args[1])
+
+    def test_stock_cycle_advises_restart_only_when_no_playable_moves_were_found(self):
+        gui = CanfieldGUI.__new__(CanfieldGUI)
+        gui.game = self.make_game()
+        gui.game.waste = [Card("2", "H")]
+        gui.stock_cycle_has_legal_move = False
+        gui.stock_cycle_start_position = gui._board_position()
+        gui.no_moves_prompt_state = None
+        gui.game_over = False
+        gui.root = object()
+
+        with patch("canfield.mycanfield.messagebox.showinfo") as showinfo:
+            gui.finish_stock_cycle()
+            gui.finish_stock_cycle()
+
+        showinfo.assert_called_once()
+        self.assertIn(
+            "full stock cycle",
+            showinfo.call_args.args[1],
+        )
+
+        gui.stock_cycle_has_legal_move = True
+        gui.no_moves_prompt_state = None
+        gui.game_over = False
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch("canfield.mycanfield.messagebox.showinfo") as showinfo:
+                gui.finish_stock_cycle()
+        showinfo.assert_not_called()
+        self.assertFalse(gui.game_over)
+        self.assertIn("playable move was found", output.getvalue())
+
+    def test_no_moves_cycle_does_not_recycle_stock_and_ends_game(self):
+        gui = CanfieldGUI.__new__(CanfieldGUI)
+        gui.game = self.make_game()
+        gui.game.waste = [Card("2", "H"), Card("3", "D")]
+        gui.deal_animation_active = False
+        gui.stock_cycle_has_legal_move = False
+        gui.stock_cycle_start_position = gui._board_position()
+        gui.no_moves_prompt_state = None
+        gui.game_over = False
+        gui.root = object()
+        gui.update_gui = Mock()
+
+        with patch("canfield.mycanfield.messagebox.showinfo") as showinfo:
+            gui.drew_card()
+            gui.drew_card()
+
+        self.assertEqual(gui.game.deck, [])
+        self.assertEqual(
+            [(card.rank, card.suit) for card in gui.game.waste],
+            [("2", "H"), ("3", "D")],
+        )
+        self.assertTrue(gui.game_over)
+        showinfo.assert_called_once()
+
+    def test_board_change_during_stock_cycle_defers_no_moves_check(self):
+        gui = CanfieldGUI.__new__(CanfieldGUI)
+        gui.game = self.make_game()
+        gui.stock_cycle_start_position = gui._board_position()
+        gui.game.tableau[0] = [Card("7", "D")]
+        gui.stock_cycle_has_legal_move = False
+        gui.game_over = False
+        gui.no_moves_prompt_state = None
+        gui.root = object()
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch("canfield.mycanfield.messagebox.showinfo") as showinfo:
+                should_end_game = gui.finish_stock_cycle()
+
+        self.assertFalse(should_end_game)
+        self.assertFalse(gui.game_over)
+        self.assertEqual(gui.stock_cycle_start_position, gui._board_position())
+        showinfo.assert_not_called()
+        self.assertIn("changed during this stock cycle", output.getvalue())
+
+    def test_playing_a_legal_move_preserves_stock_cycle_tracking(self):
+        game = self.make_game()
+        game.foundation_base = Card("5", "H")
+        game.foundation[0] = [Card("5", "H")]
+        game.tableau[0] = [Card("6", "H")]
+        gui = CanfieldGUI.__new__(CanfieldGUI)
+        gui.game = game
+        gui.deal_animation_active = False
+        gui.stock_cycle_has_legal_move = True
+        gui.stock_cycle_start_position = gui._board_position()
+        gui.no_moves_prompt_state = None
+        gui.game_over = False
+        gui.clear_hint = Mock()
+        gui.update_gui = Mock()
+        gui.root = object()
+
+        with patch("canfield.mycanfield.messagebox.showinfo") as showinfo:
+            gui.move_tableau_to_foundation_gui(0)
+            gui.finish_stock_cycle()
+
+        showinfo.assert_not_called()
+
+    def test_three_card_draw_moves_up_to_three_cards_and_scores_once(self):
+        game = self.make_game()
+        game.draw_count = 3
+        game.deck = [
+            Card("2", "H"),
+            Card("3", "D"),
+            Card("4", "C"),
+            Card("5", "S"),
+        ]
+
+        self.run_quietly(game.draw_card)
+
+        self.assertEqual([card.rank for card in game.deck], ["2"])
+        self.assertEqual(
+            [card.rank for card in game.waste],
+            ["5", "4", "3"],
+        )
+        self.assertEqual(
+            game.score_breakdown["Stock draws"],
+            game.SCORE_DECREMENT_DRAW,
+        )
+
+        game.deck = [Card("6", "H"), Card("7", "D")]
+        self.run_quietly(game.draw_card)
+
+        self.assertEqual([card.rank for card in game.deck], [])
+        self.assertEqual([card.rank for card in game.waste[-2:]], ["7", "6"])
+        self.assertEqual(
+            game.score_breakdown["Stock draws"],
+            2 * game.SCORE_DECREMENT_DRAW,
+        )
+
+    def test_waste_display_shows_the_top_cards_for_the_selected_mode(self):
+        gui = CanfieldGUI.__new__(CanfieldGUI)
+        gui.game = self.make_game()
+        gui.game.waste = [
+            Card("2", "H"),
+            Card("3", "D"),
+            Card("4", "C"),
+            Card("5", "S"),
+        ]
+
+        gui.game.draw_count = 3
+        self.assertEqual(gui._visible_waste_cards(), gui.game.waste[-3:])
+
+        gui.game.draw_count = 1
+        self.assertEqual(gui._visible_waste_cards(), gui.game.waste[-1:])
 
     def test_undo_restores_piles_and_score_breakdown(self):
         game = self.make_game()
@@ -222,6 +401,7 @@ class CanfieldRulesTests(unittest.TestCase):
         gui.game = game
         gui.root = object()
         gui.deal_animation_active = False
+        gui.game_over = False
         gui.selected_source = None
         gui.hint_widgets = []
         gui.COLORS = {"accent": "gold"}
@@ -341,6 +521,7 @@ class CanfieldRulesTests(unittest.TestCase):
         gui.game = game
         gui.root = object()
         gui.deal_animation_active = False
+        gui.game_over = False
         gui.auto_complete_check_state = None
         gui.auto_complete_check_result = False
         gui.auto_complete_prompt_state = None
@@ -357,6 +538,7 @@ class CanfieldRulesTests(unittest.TestCase):
         gui.game = game
         gui.root = object()
         gui.deal_animation_active = False
+        gui.game_over = False
         gui.auto_complete_check_state = None
         gui.auto_complete_check_result = False
         gui.auto_complete_prompt_state = None
@@ -382,6 +564,7 @@ class CanfieldRulesTests(unittest.TestCase):
         gui = CanfieldGUI.__new__(CanfieldGUI)
         gui.game = game
         gui.deal_animation_active = False
+        gui.game_over = False
         gui.selected_source = None
         gui.hint_widgets = []
 

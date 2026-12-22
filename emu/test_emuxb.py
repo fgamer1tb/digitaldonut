@@ -18,6 +18,8 @@ class _Core:
         self.xbe = object()
         self.memory = type("Memory", (), {"size": 4096})()
         self.loaded_program = None
+        self.loaded_dvd = None
+        self.loaded_mcpx_bootrom = None
         self.load_program_calls = 0
         self.step_xbe_calls = 0
         self.cpu = type(
@@ -51,6 +53,12 @@ class _Core:
         self.loaded_program = program
         self.load_program_calls += 1
 
+    def load_dvd_image(self, path):
+        self.loaded_dvd = path
+
+    def load_mcpx_bootrom(self, image):
+        self.loaded_mcpx_bootrom = image
+
     def run(self):
         return 1
 
@@ -73,7 +81,11 @@ class ProgramSelectionTests(unittest.TestCase):
         self.ui = OriginalXboxEmulatorUI.__new__(OriginalXboxEmulatorUI)
         self.ui.core = _Core()
         self.ui.program_path = "old.xbe"
+        self.ui.dvd_path = None
+        self.ui.mcpx_bootrom_path = None
         self.ui.program_var = _Variable("old.xbe")
+        self.ui.dvd_var = _Variable("DVD: No image loaded")
+        self.ui.mcpx_bootrom_var = _Variable("MCPX boot ROM: not loaded")
         self.ui.xbe_path = "old.xbe"
         self.ui.screen_var = _Variable("")
         self.ui.status_var = _Variable("")
@@ -100,6 +112,19 @@ class ProgramSelectionTests(unittest.TestCase):
         self.assertEqual(self.ui.core.loaded_program, b"\xF4")
         self.assertIsNone(self.ui.xbe_path)
         self.assertEqual(self.ui.status_var.value, "Load an XBE file before running it")
+
+    @patch("emu.emuxb.filedialog.askopenfilename", return_value="mcpx.bin")
+    @patch("builtins.open", mock_open(read_data=b"\xCC" * 512))
+    def test_select_mcpx_bootrom_loads_separate_image(self, *_):
+        self.ui.select_mcpx_bootrom()
+
+        self.assertEqual(self.ui.mcpx_bootrom_path, "mcpx.bin")
+        self.assertEqual(self.ui.core.loaded_mcpx_bootrom, b"\xCC" * 512)
+        self.assertEqual(
+            self.ui.mcpx_bootrom_var.value,
+            "MCPX boot ROM: mcpx.bin",
+        )
+        self.assertIn("mapped separately", self.ui.status_var.value)
 
     @patch("emu.emuxb.filedialog.askopenfilename", return_value="program.bin")
     @patch("builtins.open", mock_open(read_data=b"\xF4"))
@@ -286,6 +311,33 @@ class ProgramSelectionTests(unittest.TestCase):
         showerror.assert_called_once()
         self.assertIn("disk full", showerror.call_args[0][1])
         self.assertEqual(self.ui.status_var.value, "Trace save failed.")
+
+    @patch("emu.emuxb.filedialog.askopenfilename", return_value="disc.iso")
+    def test_select_dvd_mounts_image_and_updates_status(self, _):
+        self.ui.select_dvd()
+
+        self.assertEqual(self.ui.core.loaded_dvd, "disc.iso")
+        self.assertEqual(self.ui.dvd_path, "disc.iso")
+        self.assertEqual(self.ui.dvd_var.value, "DVD: disc.iso")
+        self.assertIn("DVD IMAGE MOUNTED", self.ui.screen_var.value)
+        self.assertIn("full BIOS boot is not yet supported", self.ui.status_var.value)
+
+    @patch("emu.emuxb.messagebox.showerror")
+    @patch("emu.emuxb.filedialog.askopenfilename", return_value="bad.iso")
+    def test_failed_dvd_mount_keeps_previous_selection(self, _dialog, showerror):
+        self.ui.dvd_path = "old.iso"
+        self.ui.dvd_var.set("DVD: old.iso")
+
+        def fail_load(_path):
+            raise ValueError("No XDVDFS volume descriptor found.")
+
+        self.ui.core.load_dvd_image = fail_load
+        self.ui.select_dvd()
+
+        self.assertEqual(self.ui.dvd_path, "old.iso")
+        self.assertEqual(self.ui.dvd_var.value, "DVD: old.iso")
+        showerror.assert_called_once()
+        self.assertIn("No XDVDFS", showerror.call_args[0][1])
 
 
 if __name__ == "__main__":
