@@ -65,6 +65,12 @@ class _Core:
     def run_bios(self):
         return 2
 
+    def trace_bios_io(self):
+        return [
+            "000FFFF0: IN8 0x0060 -> 0x1C",
+            "HALT EIP=000FFFF1 after 2 instruction(s).",
+        ]
+
     def step_xbe(self):
         self.step_xbe_calls += 1
         return ["00010800: 90 NOP"]
@@ -81,8 +87,10 @@ class ProgramSelectionTests(unittest.TestCase):
         self.ui = OriginalXboxEmulatorUI.__new__(OriginalXboxEmulatorUI)
         self.ui.core = _Core()
         self.ui.program_path = "old.xbe"
+        self.ui.bios_path = None
         self.ui.dvd_path = None
         self.ui.mcpx_bootrom_path = None
+        self.ui.powered_on = False
         self.ui.program_var = _Variable("old.xbe")
         self.ui.dvd_var = _Variable("DVD: No image loaded")
         self.ui.mcpx_bootrom_var = _Variable("MCPX boot ROM: not loaded")
@@ -261,6 +269,22 @@ class ProgramSelectionTests(unittest.TestCase):
         self.assertIn("BIOS HALTED\n2 instructions executed", self.ui.screen_var.value)
         self.assertIn("EIP=000FFFF1", self.ui.screen_var.value)
         self.assertIn("EAX=00000000", self.ui.screen_var.value)
+
+    def test_trace_bios_io_displays_captured_operations(self):
+        self.ui.powered_on = True
+        self.ui.bios_path = "bios.bin"
+        shown_trace = {}
+        self.ui._show_trace_window = lambda title, lines: shown_trace.update(
+            title=title,
+            lines=lines,
+        )
+
+        self.ui.trace_bios_io()
+
+        self.assertEqual(shown_trace["title"], "BIOS Port I/O Trace")
+        self.assertIn("IN8 0x0060 -> 0x1C", shown_trace["lines"][0])
+        self.assertIn("1 port operations", self.ui.screen_var.value)
+        self.assertIn("Captured 1 BIOS port I/O operations", self.ui.status_var.value)
 
     def test_step_bios_shows_instruction_and_registers(self):
         self.ui.powered_on = True

@@ -50,14 +50,19 @@ XBE loading and does not provide an Xbox runtime.
 
 The program-test CPU runs in flat 32-bit mode. BIOS tracing uses a separate
 16-bit real-mode CPU starting at `F000:FFF0`, with the BIOS mirrored into the
-real-mode address space. Unicorn follows the BIOS's GDT load, `CR0.PE` change,
-and far jump into protected mode. The reset-vector alias approximates the
-processor's hidden reset CS base; it is not a complete hardware reset model.
+real-mode address space. At most the BIOS's final 256 KiB are aliased into
+`0xC0000`-`0xFFFFF`, leaving lower RAM accessible. Unicorn follows the BIOS's
+GDT load, `CR0.PE` change, and far jump into protected mode. The reset-vector
+alias approximates the processor's hidden reset CS base; it is not a complete
+hardware reset model.
 
 The CPU routes x86 `IN` and `OUT` instructions through `XboxCore.io_bus`.
 PCI configuration mechanism 1 is registered at `0xCF8`-`0xCFF`; test devices
 can be added with `XboxCore.pci.add_device`. Other unhandled ports stop
-execution with an error. The core registers PCI identities for the Xbox host
+execution with an error in the normal CPU mode. During BIOS execution,
+unassigned port reads return all ones and writes are ignored, matching xemu's
+open-bus behavior ([source](https://github.com/xemu-project/xemu/blob/master/system/ioport.c)).
+The core registers PCI identities for the Xbox host
 bridge (`10DE:02A5`, revision `A1`) at `00:00.0`, LPC bridge (`10DE:01B2`,
 revision `B2`) at `00:01.0`, and SMBus controller (`10DE:01B4`, revision `B1`)
 at `00:01.1`. These PCI identities, LPC boot-ROM control, and minimal SMBus
@@ -69,10 +74,14 @@ bytes underneath; system reset reenables the overlay. The SMBus controller
 exposes a 32-byte I/O region at `0xC000` through
 PCI BAR1 and supports AMD756 byte-data transactions using the host address,
 command, data, and start-bit registers. Success and protocol-error status are
-modeled; other transaction types and interrupt signaling are not. Attached
-`I2CDevice` instances, including the synthetic EEPROM, can be accessed by the
-guest SMBus address register.
+modeled; other transaction types and interrupt signaling are not. PCI BAR1
+sizing probes return the correct 32-byte I/O mask, but relocating the BAR is
+not modeled yet. `I2CDevice` instances, including the synthetic EEPROM, can be
+accessed by the guest SMBus address register.
 `XboxCore` also attaches a default 256-byte EEPROM at I2C address `0x54`.
+Unassigned memory above RAM is currently modeled as zero-filled PCI space;
+writes are discarded so firmware can probe it without treating the range as
+additional RAM. This is a placeholder for PCI memory devices not yet modeled.
 The UI can load or save this EEPROM as a 256-byte binary image.
 The read-only `XboxDVDImage` reader validates raw Xbox DVD images, reads
 2048-byte sectors, and extracts files such as `default.xbe` from XDVDFS. An
@@ -116,6 +125,13 @@ instructions, stopping at `HLT` or reporting an execution error/limit. This is
 for observing BIOS behavior and does not mean the Xbox has booted successfully.
 The Step BIOS control executes one instruction at a time. Run BIOS continues
 from the current position; Reset restarts execution at the BIOS reset vector.
+**Trace BIOS I/O** resets the platform and runs from the BIOS reset vector,
+recording each guest `IN` and `OUT` with its instruction address, port, value,
+including explicit open-bus behavior for unassigned ports. It records general
+registers for the last eight instructions around those accesses to help identify
+their source without dumping BIOS instruction bytes. A rejected BIOS memory
+write includes its target, value, and source instruction address. If the
+instruction limit is reached, the trace also includes recent register state.
 Run XBE resets the CPU to the loaded XBE's entry point before execution, even
 if the console was powered on or reset after the XBE was loaded.
 The Help menu can single-step an XBE one instruction at a time, preserving its

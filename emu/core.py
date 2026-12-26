@@ -14,9 +14,13 @@ from unicorn import (
     UC_HOOK_CODE,
     UC_HOOK_INSN,
     UC_HOOK_MEM_READ,
+    UC_HOOK_MEM_READ_UNMAPPED,
     UC_HOOK_MEM_WRITE,
+    UC_HOOK_MEM_WRITE_UNMAPPED,
     UC_MODE_16,
     UC_MODE_32,
+    UC_MEM_READ_UNMAPPED,
+    UC_MEM_WRITE_UNMAPPED,
     UC_PROT_ALL,
     UC_PROT_EXEC,
     UC_PROT_READ,
@@ -55,6 +59,7 @@ DEFAULT_XBE_STACK_SIZE = 64 * 1024
 UINT32_MASK = 0xFFFFFFFF
 PAGE_SIZE = 4096
 REAL_MODE_BIOS_END = 0x100000
+REAL_MODE_BIOS_ALIAS_START = 0xC0000
 REAL_MODE_BIOS_CS = 0xF000
 REAL_MODE_RESET_IP = 0xFFF0
 PENTIUM3_RESET_CR0 = 0x60000010
@@ -213,6 +218,16 @@ XBOX_KERNEL_INTERLOCKED_THUNK_OPERATIONS = {
     53: 1,
 }
 REGISTER_NAMES = ("EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI")
+IO_CONTEXT_REGISTER_NAMES = (
+    "EAX",
+    "EBX",
+    "ECX",
+    "EDX",
+    "ESI",
+    "EDI",
+    "EBP",
+    "ESP",
+)
 UNICORN_REGISTER_IDS = {
     "EAX": UC_X86_REG_EAX,
     "ECX": UC_X86_REG_ECX,
@@ -337,6 +352,14 @@ class IOPortBus:
         if port in self._ports:
             raise ValueError(f"I/O port 0x{port:04X} is already registered.")
         self._ports[port] = (read, write)
+
+    def has_read_handler(self, port):
+        handlers = self._ports.get(port)
+        return handlers is not None and handlers[0] is not None
+
+    def has_write_handler(self, port):
+        handlers = self._ports.get(port)
+        return handlers is not None and handlers[1] is not None
 
     def read(self, port, size):
         self._validate_access(port, size)
@@ -904,6 +927,7 @@ class PCIConfigMechanism1:
     ADDRESS_MASK = 0x80FFFFFC
     CONFIG_SPACE_SIZE = 256
     READ_ONLY_OFFSETS = frozenset(range(4)) | frozenset((8, 9, 10, 11, 14))
+    BAR_OFFSETS = frozenset(range(0x10, 0x28, 4))
 
     def __init__(self, io_bus):
         self._io_bus = io_bus
@@ -912,6 +936,9 @@ class PCIConfigMechanism1:
         self._device_defaults = {}
         self._write_handlers = {}
         self._reset_handlers = {}
+        self._bar_masks = {}
+        self._bar_sizes = {}
+        self._bar_probes = set()
         for port in range(self.ADDRESS_PORT, self.DATA_PORT + 4):
             io_bus.register(port, read=self._read_port, write=self._write_port)
 
@@ -923,6 +950,7 @@ class PCIConfigMechanism1:
         config_space,
         write_handler=None,
         reset_handler=None,
+        bar_sizes=None,
     ):
         if not isinstance(bus, int) or not 0 <= bus <= 0xFF:
             raise ValueError("PCI bus number must be in the range 0-255.")
@@ -939,6 +967,30 @@ class PCIConfigMechanism1:
             raise TypeError("PCI config write handler must be callable.")
         if reset_handler is not None and not callable(reset_handler):
             raise TypeError("PCI reset handler must be callable.")
+        if bar_sizes is None:
+            bar_sizes = {}
+        if not isinstance(bar_sizes, dict):
+            raise TypeError("PCI BAR sizes must be a mapping of offsets to sizes.")
+
+        validated_bar_masks = {}
+        for offset, size in bar_sizes.items():
+            if offset not in self.BAR_OFFSETS:
+                raise ValueError("PCI BAR offset must be an aligned BAR register.")
+            if (
+                not isinstance(size, int)
+                or size < 4
+                or size > ADDRESS_SPACE_SIZE
+                or size & (size - 1)
+            ):
+                raise ValueError(
+                    "PCI BAR size must be a power of two from 4 bytes to 4 GiB."
+                )
+            bar_value = int.from_bytes(config[offset : offset + 4], "little")
+            flag_mask = 0x3 if bar_value & 1 else 0xF
+            validated_bar_masks[offset] = (
+                (UINT32_MASK & ~(size - 1) & ~flag_mask)
+                | (bar_value & flag_mask)
+            )
 
         key = (bus, device, function)
         if key in self._devices:
@@ -947,6 +999,9 @@ class PCIConfigMechanism1:
             )
         self._devices[key] = bytearray(config)
         self._device_defaults[key] = config
+        for offset, mask in validated_bar_masks.items():
+            self._bar_masks[(key, offset)] = mask
+            self._bar_sizes[(key, offset)] = bar_sizes[offset]
         if write_handler is not None:
             self._write_handlers[key] = write_handler
         if reset_handler is not None:
@@ -954,6 +1009,7 @@ class PCIConfigMechanism1:
 
     def reset(self):
         self._address = 0
+        self._bar_probes.clear()
         for key, config in self._device_defaults.items():
             self._devices[key][:] = config
         for handler in self._reset_handlers.values():
@@ -986,7 +1042,16 @@ class PCIConfigMechanism1:
         config = self._devices.get(device_key)
         if config is None or config_offset + size > self.CONFIG_SPACE_SIZE:
             return (1 << (size * 8)) - 1
-        return int.from_bytes(config[config_offset : config_offset + size], "little")
+        payload = bytearray()
+        for offset in range(config_offset, config_offset + size):
+            bar_offset = offset & ~0x03
+            bar_key = (device_key, bar_offset)
+            if bar_key in self._bar_probes:
+                mask = self._bar_masks[bar_key]
+                payload.append((mask >> (8 * (offset - bar_offset))) & 0xFF)
+            else:
+                payload.append(config[offset])
+        return int.from_bytes(payload, "little")
 
     def _write_port(self, port, size, value):
         if port < self.DATA_PORT:
@@ -1018,7 +1083,32 @@ class PCIConfigMechanism1:
         if config is None or config_offset + size > self.CONFIG_SPACE_SIZE:
             return
 
-        payload = value.to_bytes(size, "little")
+        access_size = size
+        if size == 4 and config_offset in self.BAR_OFFSETS:
+            bar_key = (device_key, config_offset)
+            if bar_key in self._bar_masks:
+                if value == UINT32_MASK:
+                    self._bar_probes.add(bar_key)
+                    return
+                self._bar_probes.discard(bar_key)
+                original = int.from_bytes(
+                    config[config_offset : config_offset + 4],
+                    "little",
+                )
+                flag_mask = 0x3 if original & 1 else 0xF
+                bar_size = self._bar_sizes[bar_key]
+                address_mask = UINT32_MASK & ~(bar_size - 1) & ~flag_mask
+                value = (value & address_mask) | (original & flag_mask)
+        else:
+            for bar_key in tuple(self._bar_probes):
+                if (
+                    bar_key[0] == device_key
+                    and config_offset < bar_key[1] + 4
+                    and config_offset + size > bar_key[1]
+                ):
+                    self._bar_probes.discard(bar_key)
+
+        payload = value.to_bytes(access_size, "little")
         for index, byte in enumerate(payload):
             offset = config_offset + index
             if offset not in self.READ_ONLY_OFFSETS:
@@ -1029,12 +1119,15 @@ class PCIConfigMechanism1:
 
 
 class Memory:
-    def __init__(self, size=RAM_SIZE):
+    def __init__(self, size=RAM_SIZE, pci_hole=False):
         if not isinstance(size, int) or size <= 0:
             raise ValueError("Memory size must be a positive integer.")
         if size >= ADDRESS_SPACE_SIZE:
             raise ValueError("RAM size must fit in the 32-bit address space.")
+        if not isinstance(pci_hole, bool):
+            raise TypeError("PCI memory hole state must be a boolean.")
         self.size = size
+        self._pci_hole_enabled = pci_hole
         self._data = bytearray(size)
         self._rom_base = None
         self._rom_data = None
@@ -1054,6 +1147,35 @@ class Memory:
             and self._mcpx_bootrom_enabled
             and self._rom_data is not None
             and self._mcpx_bootrom_data is not None
+        )
+
+    def is_pci_hole_address(self, address):
+        if (
+            not self._pci_hole_enabled
+            or not isinstance(address, int)
+            or not self.size <= address < ADDRESS_SPACE_SIZE
+        ):
+            return False
+        if (
+            self._bios_rom_enabled
+            and self._rom_alias_data is not None
+            and self._rom_alias_base <= address < REAL_MODE_BIOS_END
+        ):
+            return False
+        if (
+            self._bios_rom_enabled
+            and self._rom_data is not None
+            and self._rom_base <= address < self._rom_base + len(self._rom_data)
+        ):
+            return False
+        return True
+
+    def is_pci_hole_range(self, address, length):
+        if length <= 0 or address + length > ADDRESS_SPACE_SIZE:
+            return False
+        return all(
+            self.is_pci_hole_address(current)
+            for current in range(address, address + length)
         )
 
     def add_write_observer(self, observer):
@@ -1159,6 +1281,17 @@ class Memory:
                 if self._rom_base is not None and cursor < self._rom_base:
                     next_address = min(next_address, self._rom_base)
                 result.extend(self._data[cursor:next_address])
+            elif self.is_pci_hole_address(cursor):
+                next_address = end
+                if self._bios_rom_enabled:
+                    if (
+                        self._rom_alias_data is not None
+                        and cursor < self._rom_alias_base
+                    ):
+                        next_address = min(next_address, self._rom_alias_base)
+                    if self._rom_base is not None and cursor < self._rom_base:
+                        next_address = min(next_address, self._rom_base)
+                result.extend(b"\x00" * (next_address - cursor))
             else:
                 raise MemoryAccessError(
                     f"Memory range 0x{cursor:X}-0x{end:X} is not mapped."
@@ -1197,6 +1330,15 @@ class Memory:
             and end > self._rom_base
         ):
             raise MemoryAccessError("Mapped BIOS ROM is read-only.")
+        if end > self.size and self._pci_hole_enabled:
+            ram_end = min(end, self.size)
+            if address < ram_end:
+                ram_payload = payload[: ram_end - address]
+                self._data[address:ram_end] = ram_payload
+                if ram_payload:
+                    for observer in tuple(self._write_observers):
+                        observer(address, ram_payload)
+            return
         if end > self.size:
             raise MemoryAccessError(
                 f"Memory range 0x{address:X}-0x{end:X} is outside RAM."
@@ -1234,7 +1376,11 @@ class Memory:
         self._rom_data = rom_data
         self._bios_rom_enabled = True
         self._mcpx_bootrom_enabled = True
-        alias_data = rom_data[-REAL_MODE_BIOS_END:]
+        alias_size = min(
+            len(rom_data),
+            REAL_MODE_BIOS_END - REAL_MODE_BIOS_ALIAS_START,
+        )
+        alias_data = rom_data[-alias_size:]
         self._rom_alias_base = REAL_MODE_BIOS_END - len(alias_data)
         self._rom_alias_data = alias_data
 
@@ -1441,11 +1587,17 @@ class UnicornCPU:
         self._rom_mappings = []
         self._rom_identity = object()
         self._instruction_count = 0
+        self._pci_hole_pages = set()
         self._last_opcode = None
         self._trace_lines = None
         self._memory_error = None
         self._io_error = None
         self._fault_address = None
+        self._current_instruction_address = 0
+        self._current_instruction_bytes = b""
+        self._io_trace = None
+        self._io_context = []
+        self._io_context_ports = set()
         self._mapping_dirty = False
         self._syncing_from_engine = False
 
@@ -1455,6 +1607,11 @@ class UnicornCPU:
         self.engine.hook_add(UC_HOOK_CODE, self._on_instruction)
         self.engine.hook_add(UC_HOOK_MEM_READ, self._on_memory_read)
         self.engine.hook_add(UC_HOOK_MEM_WRITE, self._on_memory_write)
+        self.engine.hook_add(
+            UC_HOOK_MEM_READ_UNMAPPED
+            | UC_HOOK_MEM_WRITE_UNMAPPED,
+            self._on_unmapped_memory_access,
+        )
         self.engine.hook_add(
             UC_HOOK_INSN,
             self._on_port_in,
@@ -1491,10 +1648,16 @@ class UnicornCPU:
         if rom_identity == self._rom_identity:
             return
 
-        for address, size in self._rom_mappings + self._ram_mappings:
+        pci_hole_mappings = [
+            (address, PAGE_SIZE) for address in self._pci_hole_pages
+        ]
+        for address, size in (
+            self._rom_mappings + self._ram_mappings + pci_hole_mappings
+        ):
             self.engine.mem_unmap(address, size)
         self._rom_mappings = []
         self._ram_mappings = []
+        self._pci_hole_pages.clear()
 
         excluded_ranges = []
         if self.memory._bios_rom_enabled and self.memory._rom_alias_data is not None:
@@ -1611,6 +1774,8 @@ class UnicornCPU:
         self.engine.ctl_remove_cache(address, address + len(data))
 
     def _on_instruction(self, engine, address, size, _user_data):
+        self._current_instruction_address = address
+        self._current_instruction_bytes = b""
         if self._mapping_dirty:
             engine.emu_stop()
             return
@@ -1631,8 +1796,20 @@ class UnicornCPU:
             engine.emu_stop()
             return
 
+        self._current_instruction_bytes = instruction_bytes
         self._instruction_count += 1
         self._last_opcode = instruction_bytes[0] if instruction_bytes else None
+        if self._io_trace is not None:
+            register_state = tuple(
+                (
+                    name,
+                    engine.reg_read(UNICORN_REGISTER_IDS[name]) & UINT32_MASK,
+                )
+                for name in IO_CONTEXT_REGISTER_NAMES
+            )
+            self._io_context.append((address, register_state))
+            if len(self._io_context) > 8:
+                del self._io_context[0]
         if self._trace_lines is not None:
             encoded = " ".join(f"{byte:02X}" for byte in instruction_bytes)
             self._trace_lines.append(
@@ -1653,6 +1830,16 @@ class UnicornCPU:
 
     def _on_memory_read(self, _engine, _access, address, size, _value, _user_data):
         try:
+            if self.memory.is_pci_hole_range(address, size):
+                self.memory.read(address, size)
+                _engine.mem_write(address, b"\x00" * size)
+                if self._io_trace is not None:
+                    self._io_trace.append(
+                        f"{self._current_instruction_address:08X}: "
+                        f"MEM READ 0x{address:08X} ({size} byte(s)) "
+                        "from unassigned PCI space -> zero"
+                    )
+                return
             self.memory.read(address, size)
         except MemoryAccessError as error:
             self._memory_error = error
@@ -1661,20 +1848,108 @@ class UnicornCPU:
     def _on_memory_write(self, _engine, _access, address, size, value, _user_data):
         try:
             self._syncing_from_engine = True
+            if self.memory.is_pci_hole_range(address, size):
+                self.memory.write(address, value.to_bytes(size, "little"))
+                if self._io_trace is not None:
+                    self._io_trace.append(
+                        f"{self._current_instruction_address:08X}: "
+                        f"MEM WRITE 0x{address:08X} "
+                        f"({size} byte(s), value 0x{value:0{size * 2}X}) "
+                        "to unassigned PCI space"
+                    )
+                return
             self.memory.write(address, value.to_bytes(size, "little"))
         except MemoryAccessError as error:
-            self._memory_error = error
+            self._memory_error = MemoryAccessError(
+                f"{error} Write at 0x{address:08X} ({size} byte(s), "
+                f"value 0x{value:0{size * 2}X}) from instruction "
+                f"0x{self._current_instruction_address:08X}."
+            )
+            if self._io_trace is not None:
+                self._io_trace.append(
+                    f"{self._current_instruction_address:08X}: "
+                    f"MEM WRITE 0x{address:08X} "
+                    f"({size} byte(s), value 0x{value:0{size * 2}X}) "
+                    f"ERROR: {error}"
+                )
             _engine.emu_stop()
         finally:
             self._syncing_from_engine = False
 
+    def _on_unmapped_memory_access(
+        self,
+        engine,
+        access,
+        address,
+        size,
+        _value,
+        _user_data,
+    ):
+        if self.memory.is_pci_hole_address(address):
+            page_address = address & ~(PAGE_SIZE - 1)
+            if page_address not in self._pci_hole_pages:
+                engine.mem_map(
+                    page_address,
+                    PAGE_SIZE,
+                    UC_PROT_READ | UC_PROT_WRITE,
+                )
+                engine.mem_write(page_address, b"\x00" * PAGE_SIZE)
+                self._pci_hole_pages.add(page_address)
+            return True
+
+        access_names = {
+            UC_MEM_READ_UNMAPPED: "read",
+            UC_MEM_WRITE_UNMAPPED: "write",
+        }
+        access_name = access_names.get(access, "memory access")
+        access_detail = f"{size} byte(s)"
+        if access == UC_MEM_WRITE_UNMAPPED:
+            access_detail += (
+                f", value 0x{_value & ((1 << (size * 8)) - 1):0{size * 2}X}"
+            )
+        opcode = " ".join(
+            f"{byte:02X}" for byte in self._current_instruction_bytes
+        )
+        opcode_detail = f" (bytes {opcode})" if opcode else ""
+        self._memory_error = MemoryAccessError(
+            f"Unmapped memory {access_name} at 0x{address:08X} "
+            f"({access_detail}) from instruction "
+            f"0x{self._current_instruction_address:08X}"
+            f"{opcode_detail}."
+        )
+        self._fault_address = self._current_instruction_address
+        engine.emu_stop()
+        return False
+
     def _on_port_in(self, engine, port, size, _user_data):
         try:
-            return self.io_bus.read(port, size)
+            value = self.io_bus.read(port, size)
         except IOPortAccessError as error:
+            if self.bios_reset and not self.io_bus.has_read_handler(port):
+                value = (1 << (size * 8)) - 1
+                if self._io_trace is not None:
+                    self._io_trace.append(
+                        f"{self._current_instruction_address:08X}: "
+                        f"IN{size * 8} 0x{port:04X} UNASSIGNED "
+                        f"-> 0x{value:0{size * 2}X} (open bus)"
+                    )
+                    self._append_io_context(port)
+                return value
+            if self._io_trace is not None:
+                self._io_trace.append(
+                    f"{self._current_instruction_address:08X}: "
+                    f"IN{size * 8} 0x{port:04X} ERROR: {error}"
+                )
+                self._append_io_context()
             self._io_error = error
             engine.emu_stop()
             return (1 << (size * 8)) - 1
+        if self._io_trace is not None:
+            self._io_trace.append(
+                f"{self._current_instruction_address:08X}: "
+                f"IN{size * 8} 0x{port:04X} -> 0x{value:0{size * 2}X}"
+            )
+        return value
 
     def _on_port_out(self, engine, port, size, value, _user_data):
         try:
@@ -1683,14 +1958,53 @@ class UnicornCPU:
                 self.memory._mcpx_bootrom_enabled,
             )
             self.io_bus.write(port, size, value)
+            if self._io_trace is not None:
+                self._io_trace.append(
+                    f"{self._current_instruction_address:08X}: "
+                    f"OUT{size * 8} 0x{port:04X} <- 0x{value:0{size * 2}X}"
+                )
             if (
                 self.memory._bios_rom_enabled,
                 self.memory._mcpx_bootrom_enabled,
             ) != rom_mapping_enabled:
                 self._mapping_dirty = True
         except IOPortAccessError as error:
+            if self.bios_reset and not self.io_bus.has_write_handler(port):
+                if self._io_trace is not None:
+                    self._io_trace.append(
+                        f"{self._current_instruction_address:08X}: "
+                        f"OUT{size * 8} 0x{port:04X} "
+                        f"0x{value:0{size * 2}X} UNASSIGNED "
+                        "(write ignored)"
+                    )
+                    self._append_io_context(port)
+                return
+            if self._io_trace is not None:
+                self._io_trace.append(
+                    f"{self._current_instruction_address:08X}: "
+                    f"OUT{size * 8} 0x{port:04X} "
+                    f"0x{value:0{size * 2}X} ERROR: {error}"
+                )
+                self._append_io_context()
             self._io_error = error
             engine.emu_stop()
+
+    def _append_io_context(self, port):
+        if port in self._io_context_ports:
+            return
+        self._io_context_ports.add(port)
+        self._append_recent_registers("the I/O access")
+
+    def _append_recent_registers(self, context):
+        self._io_trace.append(
+            f"Recent CPU registers before {context} "
+            "(last 8 instructions):"
+        )
+        for address, values in self._io_context:
+            registers = " ".join(
+                f"{name}={value:08X}" for name, value in values
+            )
+            self._io_trace.append(f"  {address:08X}: {registers}")
 
     def _sync_registers_to_engine(self):
         for name, register_id in UNICORN_REGISTER_IDS.items():
@@ -1725,6 +2039,8 @@ class UnicornCPU:
         self.eip = entry_point
         self.halted = False
         self._instruction_count = 0
+        self._io_context.clear()
+        self._io_context_ports.clear()
         self._fault_address = None
         self._mapping_dirty = False
         self.engine.reg_write(UC_X86_REG_EFLAGS, 0x2)
@@ -1852,7 +2168,7 @@ class XboxCore:
     EEPROM_SIZE = 256
 
     def __init__(self, ram_size=RAM_SIZE):
-        self.memory = Memory(ram_size)
+        self.memory = Memory(ram_size, pci_hole=True)
         self.io_bus = IOPortBus()
         self.smbus = SMBusController(self.io_bus)
         self.dvd_drive = ATAPIDVDDrive(self.io_bus)
@@ -1901,6 +2217,14 @@ class XboxCore:
                     config,
                     write_handler=self._write_lpc_config,
                     reset_handler=self._reset_lpc,
+                )
+            elif (bus, device, function) == (0, 1, 1):
+                self.pci.add_device(
+                    bus,
+                    device,
+                    function,
+                    config,
+                    bar_sizes={0x14: self.smbus.REGION_SIZE},
                 )
             else:
                 self.pci.add_device(bus, device, function, config)
@@ -2281,6 +2605,38 @@ class XboxCore:
         if not isinstance(max_instructions, int) or max_instructions <= 0:
             raise ValueError("Instruction limit must be a positive integer.")
         return self._get_bios_cpu().run(max_instructions)
+
+    def trace_bios_io(self, max_instructions=10000):
+        if self.bios_base is None:
+            raise ValueError("Load a BIOS image before tracing its I/O.")
+        if not isinstance(max_instructions, int) or max_instructions <= 0:
+            raise ValueError("Instruction limit must be a positive integer.")
+
+        cpu = self._get_bios_cpu()
+        self.reset()
+        events = []
+        cpu._io_trace = events
+        try:
+            instructions = cpu.run(max_instructions)
+        except (
+            CPUExecutionError,
+            ExecutionLimitError,
+            IOPortAccessError,
+            MemoryAccessError,
+        ) as error:
+            if isinstance(error, ExecutionLimitError):
+                cpu._append_recent_registers("the instruction limit")
+            events.append(
+                f"STOP EIP={cpu.eip:08X} after {cpu._instruction_count} "
+                f"instruction(s): {error}"
+            )
+        else:
+            events.append(
+                f"HALT EIP={cpu.eip:08X} after {instructions} instruction(s)."
+            )
+        finally:
+            cpu._io_trace = None
+        return events
 
     def step_bios(self):
         lines = self._get_bios_cpu().trace(1)

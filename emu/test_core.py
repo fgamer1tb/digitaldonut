@@ -1,6 +1,7 @@
 import struct
 import unittest
 
+from unicorn import UC_MODE_16
 from unicorn.x86_const import UC_CPU_X86_PENTIUM3
 
 from .core import (
@@ -17,6 +18,7 @@ from .core import (
     MemoryAccessError,
     UnsupportedInstructionError,
     UnsupportedKernelExportError,
+    UnicornCPU,
     XboxCore,
     XBEFormatError,
 )
@@ -71,6 +73,15 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaises(MemoryAccessError):
             memory.write(-1, b"x")
 
+    def test_pci_hole_reads_zero_and_discards_writes(self):
+        memory = Memory(4096, pci_hole=True)
+        address = 0x08FF0000
+
+        self.assertTrue(memory.is_pci_hole_address(address))
+        self.assertEqual(memory.read(address, 4), b"\x00" * 4)
+        memory.write(address, b"\x78\x56\x34\x12")
+        self.assertEqual(memory.read(address, 4), b"\x00" * 4)
+
     def test_mapped_rom_is_readable_but_not_writable(self):
         memory = Memory(4096)
         rom = b"\x90" * 32
@@ -90,6 +101,19 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(memory.read(0x100000 - len(rom), len(rom)), rom)
         with self.assertRaisesRegex(MemoryAccessError, "alias is read-only"):
             memory.write(0x100000 - len(rom), b"\x00")
+
+    def test_large_bios_alias_does_not_hide_low_ram(self):
+        memory = Memory(2 * 1024 * 1024)
+        rom = b"\xA5" * (1024 * 1024)
+        rom_base = (1 << 32) - len(rom)
+        memory.map_rom(rom_base, rom)
+
+        self.assertEqual(memory.read(0x10000, 1), b"\x00")
+        memory.write(0x10000, b"\x5A")
+        self.assertEqual(memory.read(0x10000, 1), b"\x5A")
+        self.assertEqual(memory.read(0xC0000, 1), b"\xA5")
+        with self.assertRaisesRegex(MemoryAccessError, "alias is read-only"):
+            memory.write(0xC0000, b"\x00")
 
 
 class CpuTests(unittest.TestCase):
@@ -323,6 +347,28 @@ class CpuTests(unittest.TestCase):
 
         self.assertEqual(core.run(), 6)
         self.assertEqual(core.cpu.registers["EAX"], 0x0000C001)
+
+    def test_smbus_pci_bar_reports_its_size_to_firmware(self):
+        core = XboxCore(ram_size=4096)
+        program = bytes.fromhex(
+            "BAF80C0000"      # MOV EDX, 0xCF8
+            "B814090080"      # Select the SMBus BAR1
+            "EF"
+            "BAFC0C0000"      # MOV EDX, 0xCFC
+            "B8FFFFFFFF"      # Probe BAR sizing
+            "EF"
+            "ED"              # Read the BAR mask
+            "A300010000"      # Save the probe result
+            "B801C00000"      # Restore BAR1 to 0xC001
+            "EF"
+            "F4"
+        )
+        core.load_program(program)
+
+        self.assertEqual(core.run(), 11)
+        self.assertEqual(core.memory.read_u32(0x100), 0xFFFFFFE1)
+        core.io_bus.write(0xCF8, 4, 0x80000914)
+        self.assertEqual(core.io_bus.read(0xCFC, 4), 0x0000C001)
 
     def test_smbus_can_read_and_write_attached_eeprom(self):
         core = XboxCore(ram_size=4096)
@@ -973,6 +1019,161 @@ class CpuTests(unittest.TestCase):
         self.assertIn("000F0020: BA F8 0C 00 00", trace[8])
         self.assertEqual(core._bios_cpu.registers["EAX"], 0x02A510DE)
         self.assertEqual(trace[-1], "Trace stopped: CPU halted.")
+
+    def test_real_mode_bios_can_probe_and_restore_smbus_pci_bar(self):
+        core = XboxCore(ram_size=4096)
+        bios = bytearray(0x10000)
+        probe_code = bytes.fromhex(
+            "BAF80C"                    # MOV DX, 0xCF8
+            "66B814090080"              # MOV EAX, SMBus BAR1 address
+            "66EF"                      # OUT DX, EAX
+            "BAFC0C"                    # MOV DX, 0xCFC
+            "66B8FFFFFFFF"              # Probe the BAR size
+            "66EF"
+            "66ED"                      # IN EAX, DX
+            "66A30002"                  # Save the mask to RAM
+            "66B801C00000"              # Restore BAR1 to 0xC001
+            "66EF"
+            "F4"
+        )
+        bios[0x100 : 0x100 + len(probe_code)] = probe_code
+        bios[-16:-11] = bytes.fromhex("EA000100F0")
+        core.load_bios(bios)
+
+        io_trace = core.trace_bios_io(max_instructions=100)
+
+        self.assertIn(
+            "OUT32 0x0CF8 <- 0x80000914",
+            "\n".join(io_trace),
+        )
+        self.assertIn(
+            "IN32 0x0CFC -> 0xFFFFFFE1",
+            "\n".join(io_trace),
+        )
+        self.assertTrue(io_trace[-1].startswith("HALT"))
+        self.assertEqual(core.memory.read_u32(0x200), 0xFFFFFFE1)
+        core.io_bus.write(0xCF8, 4, 0x80000914)
+        self.assertEqual(core.io_bus.read(0xCFC, 4), 0x0000C001)
+
+    def test_bios_io_trace_logs_unassigned_port_read_as_open_bus(self):
+        core = XboxCore(ram_size=4096)
+        bios = bytearray(0x10000)
+        bios[0x100:0x105] = bytes.fromhex("BA3412ECF4")
+        bios[-16:-11] = bytes.fromhex("EA000100F0")
+        core.load_bios(bios)
+
+        io_trace = core.trace_bios_io(max_instructions=100)
+
+        self.assertTrue(
+            any(
+                "IN8 0x1234 UNASSIGNED -> 0xFF (open bus)" in line
+                for line in io_trace
+            )
+        )
+        self.assertTrue(
+            any("EDX=00001234" in line for line in io_trace)
+        )
+        self.assertTrue(io_trace[-1].startswith("HALT"))
+
+    def test_bios_io_trace_ignores_unassigned_port_writes(self):
+        core = XboxCore(ram_size=4096)
+        bios = bytearray(0x10000)
+        bios[0x100:0x107] = bytes.fromhex("BA3412B07BEEF4")
+        bios[-16:-11] = bytes.fromhex("EA000100F0")
+        core.load_bios(bios)
+
+        io_trace = core.trace_bios_io(max_instructions=100)
+
+        self.assertTrue(
+            any(
+                "OUT8 0x1234 0x7B UNASSIGNED (write ignored)" in line
+                for line in io_trace
+            )
+        )
+        self.assertTrue(io_trace[-1].startswith("HALT"))
+
+    def test_bios_io_trace_reports_bios_rom_write_details(self):
+        core = XboxCore(ram_size=4096)
+        bios = bytearray(0x10000)
+        write_code = bytes.fromhex("66B8785634126766A300000F00F4")
+        bios[0x100 : 0x100 + len(write_code)] = write_code
+        bios[-16:-11] = bytes.fromhex("EA000100F0")
+        core.load_bios(bios)
+
+        io_trace = core.trace_bios_io(max_instructions=100)
+
+        self.assertIn("Mapped BIOS ROM alias is read-only", io_trace[-1])
+        self.assertIn("Write at 0x000F0000", io_trace[-1])
+        self.assertIn("value 0x12345678", io_trace[-1])
+        self.assertIn("instruction 0x000F0106", io_trace[-1])
+
+    def test_cpu_trace_reports_unmapped_memory_access_address(self):
+        memory = Memory(4096)
+        memory.write(0x100, bytes.fromhex("A10020F4"))
+        cpu = UnicornCPU(memory, mode=UC_MODE_16)
+        cpu.reset(entry_point=0x100)
+
+        trace = cpu.trace(max_instructions=100)
+
+        self.assertIn("Unmapped memory read at 0x00002000", trace[-1])
+        self.assertIn("instruction 0x00000100", trace[-1])
+
+    def test_cpu_trace_reports_unmapped_write_value_and_opcode(self):
+        memory = Memory(4096)
+        memory.write(0x100, bytes.fromhex("B83412A30020F4"))
+        cpu = UnicornCPU(memory, mode=UC_MODE_16)
+        cpu.reset(entry_point=0x100)
+
+        trace = cpu.trace(max_instructions=100)
+
+        self.assertIn("Unmapped memory write at 0x00002000", trace[-1])
+        self.assertIn("value 0x1234", trace[-1])
+        self.assertIn("instruction 0x00000103 (bytes A3 00 20)", trace[-1])
+
+    def test_bios_io_trace_discards_unassigned_pci_memory_writes(self):
+        core = XboxCore(ram_size=4096)
+        bios = bytearray(0x10000)
+        write_code = bytes.fromhex("6766C7050000FF0878563412F4")
+        bios[0x100 : 0x100 + len(write_code)] = write_code
+        bios[-16:-11] = bytes.fromhex("EA000100F0")
+        core.load_bios(bios)
+
+        io_trace = core.trace_bios_io(max_instructions=100)
+
+        self.assertTrue(io_trace[-1].startswith("HALT"))
+        self.assertTrue(
+            any(
+                "MEM WRITE 0x08FF0000" in line
+                and "to unassigned PCI space" in line
+                for line in io_trace
+            )
+        )
+        self.assertEqual(core.memory.read(0x08FF0000, 4), b"\x00" * 4)
+
+    def test_bios_io_trace_includes_context_when_instruction_limit_is_reached(self):
+        core = XboxCore(ram_size=4096)
+        bios = bytearray(0x10000)
+        bios[0x100:0x102] = bytes.fromhex("EBFE")
+        bios[-16:-11] = bytes.fromhex("EA000100F0")
+        core.load_bios(bios)
+
+        io_trace = core.trace_bios_io(max_instructions=6)
+
+        self.assertTrue(io_trace[-1].startswith("STOP EIP="))
+        self.assertTrue(
+            any(
+                line.startswith("  000F0100:")
+                for line in io_trace
+            )
+        )
+        self.assertTrue(
+            any(
+                line.startswith(
+                    "Recent CPU registers before the instruction limit"
+                )
+                for line in io_trace
+            )
+        )
 
     def test_reset_returns_to_loaded_bios_vector(self):
         core = XboxCore(ram_size=4096)

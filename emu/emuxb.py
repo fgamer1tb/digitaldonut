@@ -149,6 +149,10 @@ class OriginalXboxEmulatorUI(tk.Tk):
             label="Step XBE",
             command=self.step_xbe,
         )
+        help_menu.add_command(
+            label="Trace BIOS Port I/O",
+            command=self.trace_bios_io,
+        )
         menu_bar.add_cascade(label="Help", menu=help_menu)
         self.configure(menu=menu_bar)
 
@@ -250,6 +254,18 @@ class OriginalXboxEmulatorUI(tk.Tk):
             padx=10,
             pady=6,
         ).pack(side="left")
+        tk.Button(
+            second_button_row,
+            text="Trace BIOS I/O",
+            command=self.trace_bios_io,
+            bg="#304333",
+            fg=COLORS["text"],
+            activebackground="#426449",
+            font=("Arial", 10, "bold"),
+            relief="flat",
+            padx=10,
+            pady=6,
+        ).pack(side="left", padx=(8, 0))
         tk.Button(
             first_button_row,
             text="Trace XBE",
@@ -1160,6 +1176,35 @@ class OriginalXboxEmulatorUI(tk.Tk):
             "Traced up to 32 instructions from real-mode F000:FFF0; "
             "Xbox-specific hardware is still missing."
         )
+
+    def trace_bios_io(self):
+        if self.bios_path is None:
+            self.status_var.set("Load a BIOS image before tracing its I/O")
+            return
+        if not self.powered_on:
+            self.status_var.set("Power on the console before tracing BIOS I/O")
+            return
+
+        io_lines = self.core.trace_bios_io()
+        self._show_trace_window("BIOS Port I/O Trace", io_lines)
+        operation_count = sum(
+            " IN" in line or " OUT" in line
+            for line in io_lines
+        )
+        stopped_with_error = bool(
+            io_lines and io_lines[-1].startswith("STOP")
+        )
+        self.screen_var.set(
+            f"BIOS I/O TRACE {'STOPPED' if stopped_with_error else 'COMPLETE'}\n"
+            f"{operation_count} port operations\n"
+            "See trace window for addresses and values"
+        )
+        if stopped_with_error:
+            self.status_var.set(io_lines[-1])
+        else:
+            self.status_var.set(
+                f"Captured {operation_count} BIOS port I/O operations."
+            )
 
     def run_bios(self):
         if self.bios_path is None:
